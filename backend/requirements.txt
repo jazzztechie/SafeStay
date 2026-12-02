@@ -1,0 +1,8 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.32,<1
+pydantic-settings>=2.6,<3
+supabase>=2.10,<3
+python-multipart>=0.0.18
+opencv-python-headless>=4.10,<5
+reportlab>=4.2,<5
+httpx>=0.28,<1

@@ -1,0 +1,154 @@
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from uuid import uuid4
+from pydantic import BaseModel, Field
+from app.db import get_user_db
+from app.models import VerificationCheckInput
+from supabase import Client
+
+router = APIRouter(prefix='/admin', tags=['administration'])
+
+def staff(request: Request, *, admin_only: bool = False) -> tuple[Client, str, str]:
+    db = get_user_db(request)
+    token = request.headers.get('authorization', '').removeprefix('Bearer ').strip()
+    try:
+        auth_user = db.auth.get_user(token).user
+    except Exception as exc:
+        raise HTTPException(401, 'Invalid or expired session') from exc
+    if not auth_user:
+        raise HTTPException(401, 'Invalid or expired session')
+    profile = db.table('users').select('role').eq('id', auth_user.id).single().execute().data
+    role = profile.get('role') if profile else None
+    if role not in (['admin'] if admin_only else ['admin','moderator']):
+        raise HTTPException(403, 'Staff authorization required')
+    return db, auth_user.id, role
+
+def audit(db: Client, actor: str, role: str, action: str, target_type: str, target_id: str | None, details: dict | None = None):
+    if role == 'admin':
+        db.table('admin_audit_logs').insert({'actor_id': actor, 'action': action, 'target_type': target_type, 'target_id': target_id, 'details': details or {}}).execute()
+
+class PropertyInput(BaseModel):
+    name: str = Field(min_length=2, max_length=160)
+    address: str = Field(min_length=5, max_length=500)
+    city: str = Field(min_length=2, max_length=100)
+    locality: str = Field(min_length=2, max_length=100)
+    nearby_college: str | None = None
+    monthly_rent: int | None = Field(default=None, ge=0)
+    property_type: str | None = None
+    sharing_type: str | None = None
+    amenities: list[str] = Field(default_factory=list)
+    published: bool = False
+
+class ReviewDecision(BaseModel):
+    status: str
+    reviewer_note: str | None = Field(default=None, max_length=2000)
+
+class ModerationDecision(BaseModel):
+    status: str
+
+@router.get('/properties')
+def list_properties(request: Request):
+    db, _, _ = staff(request)
+    return db.table('properties').select('*').order('created_at', desc=True).execute().data
+
+@router.post('/properties', status_code=201)
+def create_property(payload: PropertyInput, request: Request):
+    db, actor, role = staff(request, admin_only=True)
+    row = db.table('properties').insert({**payload.model_dump(), 'created_by': actor}).execute().data[0]
+    audit(db, actor, role, 'property.created', 'property', row['id'])
+    return row
+
+@router.patch('/properties/{property_id}')
+def update_property(property_id: str, payload: PropertyInput, request: Request):
+    db, actor, role = staff(request, admin_only=True)
+    row = db.table('properties').update(payload.model_dump()).eq('id', property_id).execute().data
+    if not row:
+        raise HTTPException(404, 'Property not found')
+    audit(db, actor, role, 'property.updated', 'property', property_id)
+    return row[0]
+
+@router.post('/properties/{property_id}/photos', status_code=201)
+async def upload_property_photo(property_id: str, request: Request, file: UploadFile = File(...), caption: str = Form(default='')):
+    db, actor, role = staff(request, admin_only=True)
+    allowed = {'image/jpeg','image/png','image/webp'}
+    if file.content_type not in allowed:
+        raise HTTPException(415, 'Use a JPG, PNG or WebP property photo.')
+    content = await file.read(15 * 1024 * 1024 + 1)
+    if len(content) > 15 * 1024 * 1024:
+        raise HTTPException(413, 'Photo is larger than 15 MB.')
+    property_row = db.table('properties').select('id').eq('id',property_id).maybe_single().execute().data
+    if not property_row:
+        raise HTTPException(404, 'Property not found')
+    path=f'{property_id}/{uuid4()}-{(file.filename or "property-photo").replace("/","_").replace("\\","_")}'
+    try:
+        db.storage.from_('property-photos').upload(path,content,file_options={'content-type':file.content_type,'upsert':'false'})
+        row=db.table('property_photos').insert({'property_id':property_id,'storage_path':path,'caption':caption[:200] or None,'uploaded_by':actor}).execute().data[0]
+    except Exception as exc:
+        raise HTTPException(502, 'Could not store the property photo.') from exc
+    audit(db,actor,role,'property.photo_added','property',property_id,{'photo_id':row['id']})
+    return row
+
+@router.get('/verifications')
+def list_verifications(request: Request):
+    db, _, _ = staff(request)
+    return db.table('verification_reports').select('id,property_id,property_name,address,city,locality,summary_status,source_type,created_at,verification_checks(*)').order('created_at', desc=True).execute().data
+
+@router.post('/verifications/{report_id}/checks', status_code=201)
+def add_verification_check(report_id: str, payload: VerificationCheckInput, request: Request):
+    db, actor, role = staff(request, admin_only=True)
+    report = db.table('verification_reports').select('id,property_id').eq('id', report_id).maybe_single().execute().data
+    if not report:
+        raise HTTPException(404, 'Verification request not found')
+    check = db.table('verification_checks').insert({**payload.model_dump(mode='json'), 'property_id': report.get('property_id'), 'verification_report_id': report_id, 'source_type': 'admin_verified', 'reviewer_id': actor, 'retrieved_at': datetime.now(timezone.utc).isoformat()}).execute().data[0]
+    source = str(payload.source_url) if payload.source_url else None
+    if source or payload.document_id:
+        db.table('evidence_sources').insert({'verification_check_id': check['id'], 'source_url': source, 'document_id': payload.document_id, 'title': payload.category}).execute()
+    audit(db, actor, role, 'verification.check_added', 'verification_report', report_id, {'category': payload.category, 'status': payload.status.value})
+    return check
+
+@router.get('/residents')
+def resident_queue(request: Request):
+    db, _, _ = staff(request, admin_only=True)
+    # The view omits user IDs and all document paths until a reviewer claims a specific case.
+    return db.table('resident_review_queue').select('id,property_id,status,created_at,assigned_to').order('created_at').execute().data
+
+@router.post('/residents/{verification_id}/claim')
+def claim_resident(verification_id: str, request: Request):
+    db, actor, role = staff(request, admin_only=True)
+    result = db.rpc('claim_resident_verification', {'request_id': verification_id}).execute().data
+    if not result:
+        raise HTTPException(409, 'This verification is assigned to another reviewer or is unavailable.')
+    row = db.table('resident_verifications').select('id,property_id,status,private_storage_path,created_at').eq('id', verification_id).single().execute().data
+    signed_url = None
+    if row.get('private_storage_path'):
+        signed = db.storage.from_('resident-verification').create_signed_url(row['private_storage_path'], 180)
+        signed_url = signed.get('signedURL') or signed.get('signedUrl')
+    audit(db, actor, role, 'resident_verification.claimed', 'resident_verification', verification_id)
+    return {'id': row['id'], 'property_id': row['property_id'], 'status': row['status'], 'created_at': row['created_at'], 'document_url': signed_url}
+
+@router.patch('/residents/{verification_id}')
+def decide_resident(verification_id: str, payload: ReviewDecision, request: Request):
+    if payload.status not in ('verified','rejected'):
+        raise HTTPException(422, 'Status must be verified or rejected')
+    db, actor, role = staff(request, admin_only=True)
+    row = db.table('resident_verifications').update({'status': payload.status, 'reviewed_by': actor, 'reviewed_at': datetime.now(timezone.utc).isoformat(), 'private_notes': payload.reviewer_note}).eq('id', verification_id).eq('assigned_to', actor).execute().data
+    if not row:
+        raise HTTPException(404, 'Verification not assigned to this reviewer')
+    audit(db, actor, role, 'resident_verification.'+payload.status, 'resident_verification', verification_id)
+    return {'id': verification_id, 'status': payload.status, 'reviewed_at': row[0]['reviewed_at']}
+
+@router.get('/moderation')
+def moderation_queue(request: Request):
+    db, _, _ = staff(request)
+    return db.table('moderation_reports').select('id,target_type,target_id,reason,status,created_at').in_('status',['open','reviewing']).order('created_at').execute().data
+
+@router.patch('/moderation/{report_id}')
+def moderate_report(report_id: str, payload: ModerationDecision, request: Request):
+    if payload.status not in ('reviewing','resolved','dismissed'):
+        raise HTTPException(422, 'Unsupported moderation status')
+    db, actor, role = staff(request)
+    row = db.table('moderation_reports').update({'status':payload.status,'reviewed_by':actor}).eq('id',report_id).execute().data
+    if not row:
+        raise HTTPException(404, 'Moderation report not found')
+    audit(db, actor, role, 'moderation.report_'+payload.status, 'moderation_report', report_id)
+    return row[0]
