@@ -10,6 +10,9 @@ class Settings(BaseSettings):
     reddit_client_id: str = ''
     reddit_client_secret: str = ''
     reddit_user_agent: str = 'SafeStay/0.1'
+    reddit_data_api_approved: bool = False
+    tinyfish_api_key: str = ''
+    google_maps_api_key: str = ''
     vision_api_url: str = ''
     vision_api_key: str = ''
     vision_model: str = 'gpt-4o-mini'

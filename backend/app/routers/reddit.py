@@ -10,6 +10,8 @@ router = APIRouter(prefix='/reddit', tags=['reddit'])
 async def search_public_posts(query: str) -> list[dict]:
     """Search Reddit through OAuth; never fall back to fabricated or unauthenticated results."""
     settings = get_settings()
+    if not settings.reddit_data_api_approved:
+        raise HTTPException(503, 'Reddit Data API collection is disabled until Reddit approves this app for the intended use. Reddit search links remain available.')
     if not settings.reddit_client_id or not settings.reddit_client_secret:
         raise HTTPException(503, 'Authorized Reddit API credentials are not configured. No live results are available.')
     headers = {'User-Agent': settings.reddit_user_agent}

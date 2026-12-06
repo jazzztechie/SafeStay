@@ -1,12 +1,12 @@
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
-from app.routers import properties, verification, community, reddit, inspection, reports, chat, admin
+from app.routers import properties, verification, community, reddit, inspection, reports, chat, admin, sources
 
 settings = get_settings()
 app = FastAPI(title='SafeStay API', version='0.1.0', description='Evidence-first student accommodation discovery API')
 app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_origin], allow_credentials=True, allow_methods=['GET','POST','PATCH','DELETE'], allow_headers=['Authorization','Content-Type'])
-for router in (properties.router, verification.router, community.router, reddit.router, inspection.router, reports.router, chat.router, admin.router):
+for router in (properties.router, verification.router, community.router, reddit.router, inspection.router, reports.router, chat.router, admin.router, sources.router):
     app.include_router(router, prefix='/api')
 
 @app.get('/health')

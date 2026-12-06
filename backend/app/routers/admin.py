@@ -88,6 +88,52 @@ async def upload_property_photo(property_id: str, request: Request, file: Upload
     audit(db,actor,role,'property.photo_added','property',property_id,{'photo_id':row['id']})
     return row
 
+@router.get('/property-claims')
+def list_property_claims(request: Request):
+    db, _, _ = staff(request)
+    rows = db.table('property_claims').select('id,property_id,claimant_id,official_website_url,claim_note,evidence_path,status,created_at').eq('status','pending').order('created_at').execute().data or []
+    output=[]
+    for row in rows:
+        signed=db.storage.from_('owner-claim-evidence').create_signed_url(row['evidence_path'],300)
+        evidence_url=signed.get('signedURL') or signed.get('signedUrl')
+        property_row=db.table('properties').select('name,address,city,locality').eq('id',row['property_id']).maybe_single().execute().data or {}
+        output.append({**row,'property':property_row,'evidence_url':evidence_url})
+    return output
+
+@router.patch('/property-claims/{claim_id}')
+def review_property_claim(claim_id: str, payload: ReviewDecision, request: Request):
+    if payload.status not in ('verified','rejected'):
+        raise HTTPException(422,'Owner claim status must be verified or rejected.')
+    db, actor, role = staff(request)
+    row=db.table('property_claims').update({'status':payload.status,'reviewed_by':actor,'reviewed_at':datetime.now(timezone.utc).isoformat(),'updated_at':datetime.now(timezone.utc).isoformat()}).eq('id',claim_id).eq('status','pending').execute().data
+    if not row:
+        raise HTTPException(404,'Pending owner claim not found.')
+    audit(db,actor,role,'property_claim.'+payload.status,'property_claim',claim_id,{'reviewer_note':payload.reviewer_note})
+    return {'id':claim_id,'status':payload.status}
+
+@router.get('/property-photos')
+def list_pending_property_photos(request: Request):
+    db, _, _ = staff(request)
+    rows=db.table('property_photos').select('id,property_id,storage_path,caption,photo_source,review_status,created_at').eq('review_status','pending').order('created_at').execute().data or []
+    output=[]
+    for row in rows:
+        signed=db.storage.from_('property-photos').create_signed_url(row['storage_path'],300)
+        photo_url=signed.get('signedURL') or signed.get('signedUrl')
+        property_row=db.table('properties').select('name,city,locality').eq('id',row['property_id']).maybe_single().execute().data or {}
+        output.append({**row,'property':property_row,'photo_url':photo_url})
+    return output
+
+@router.patch('/property-photos/{photo_id}')
+def review_property_photo(photo_id: str, payload: ReviewDecision, request: Request):
+    if payload.status not in ('approved','rejected'):
+        raise HTTPException(422,'Photo review status must be approved or rejected.')
+    db, actor, role = staff(request)
+    row=db.table('property_photos').update({'review_status':payload.status}).eq('id',photo_id).eq('review_status','pending').execute().data
+    if not row:
+        raise HTTPException(404,'Pending property photo not found.')
+    audit(db,actor,role,'property_photo.'+payload.status,'property_photo',photo_id,{'photo_source':row[0].get('photo_source')})
+    return {'id':photo_id,'review_status':payload.status}
+
 @router.get('/verifications')
 def list_verifications(request: Request):
     db, _, _ = staff(request)

@@ -27,8 +27,11 @@ def build_property_report(property_id: str, db: Client) -> dict:
     question_ids = [q['id'] for q in questions]
     answers = db.table('public_community_answers').select('question_id,body,contributor,verification_status,created_at').in_('question_id', question_ids).execute().data if question_ids else []
     discussions = db.table('reddit_discussions').select('title,excerpt,subreddit,published_at,original_url,retrieved_at').eq('property_id', property_id).order('published_at', desc=True).limit(10).execute().data
+    web_sources = db.table('property_sources').select('source_type,site_name,title,source_url,retrieved_at,match_status').eq('property_id', property_id).order('retrieved_at', desc=True).limit(50).execute().data
+    public_documents = db.table('property_documents').select('title,document_type,document_url,source_url,retrieved_at,match_status').eq('property_id', property_id).order('retrieved_at', desc=True).limit(50).execute().data
     return {'property': property_result.data, 'generated_at': datetime.now(timezone.utc).isoformat(), 'verification_checks': checks,
             'questions': questions, 'answers': answers, 'reddit_discussions': discussions,
+            'web_sources': web_sources, 'public_documents': public_documents,
             'photo_inspections': [], 'limitations': ['No public photo-inspection observations are available in this report endpoint.']}
 
 @router.get('/property/{property_id}')
@@ -80,6 +83,24 @@ def property_report_pdf(property_id: str, db: Client = Depends(get_user_db)):
                 story.append(KeepTogether([Paragraph(f"<b>{escape(post['title'])}</b> · {escape(post['subreddit'])}",styles['BodyText']),Paragraph(f"<link href='{escape(url)}' color='#7752a4'>Open original source</link>",styles['Small']),Spacer(1,3*mm)]))
     else:
         story.append(Paragraph('No linked Reddit discussions are stored for this property.',styles['BodyText']))
+    story.append(Paragraph('Other public web sources',styles['SectionHead']))
+    if report['web_sources']:
+        for source in report['web_sources']:
+            url=source.get('source_url') or ''
+            if url.startswith(('https://','http://')):
+                story.append(Paragraph(f"<b>{escape(source.get('title') or 'Public source')}</b> · {escape(source.get('site_name') or source.get('source_type') or '')} · match: {escape(source.get('match_status') or 'unreviewed')}",styles['Small']))
+                story.append(Paragraph(f"<link href='{escape(url)}' color='#7752a4'>Open original source</link>",styles['Small']))
+    else:
+        story.append(Paragraph('No saved public web sources are available for this property.',styles['BodyText']))
+    story.append(Paragraph('Public document links',styles['SectionHead']))
+    if report['public_documents']:
+        for paper in report['public_documents']:
+            url=paper.get('document_url') or ''
+            if url.startswith(('https://','http://')):
+                story.append(Paragraph(f"<b>{escape(paper.get('document_type') or 'Public document')}</b> · {escape(paper.get('title') or '')} · match: {escape(paper.get('match_status') or 'unreviewed')}",styles['Small']))
+                story.append(Paragraph(f"<link href='{escape(url)}' color='#7752a4'>Open original PDF</link>",styles['Small']))
+    else:
+        story.append(Paragraph('No public PDF links have been found yet.',styles['BodyText']))
     story += [Paragraph('Recommended next steps',styles['SectionHead']),Paragraph('Check important records directly with the issuing authority. Tour the property, clarify rent and deposit terms in writing, and request a qualified inspection for physical concerns.',styles['BodyText']),Spacer(1,5*mm),Paragraph(DISCLAIMER,styles['Small'])]
     doc.build(story)
     out.seek(0)
