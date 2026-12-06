@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote, quote_plus, urlparse
+from urllib.parse import quote_plus, urlparse
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
@@ -18,8 +17,6 @@ TINYFISH_SEARCH = 'https://api.search.tinyfish.ai'
 TINYFISH_FETCH = 'https://api.fetch.tinyfish.ai'
 SCAN_FRESH_DAYS = 180
 MAX_FETCH_URLS = 10
-GOOGLE_PLACES_SEARCH = 'https://places.googleapis.com/v1/places:searchText'
-GOOGLE_PLACES_BASE = 'https://places.googleapis.com/v1/places/'
 
 
 class DiscoveryInput(BaseModel):
@@ -265,96 +262,6 @@ def property_sources_public(property_id: str, request: Request):
     listing = db.table('properties').select('name,address,locality,city').eq('id', property_id).single().execute().data
     google_query = ' '.join(filter(None, [listing.get('name'), listing.get('address'), listing.get('locality'), listing.get('city')]))
     return {'scans': scans, 'sources': sources, 'documents': documents, 'google_maps_url': f'https://www.google.com/maps/search/?api=1&query={quote_plus(google_query)}'}
-
-
-@router.get('/property/{property_id}/google-reviews')
-async def google_reviews_public(property_id: str, request: Request):
-    """Fetch current Places data on demand; Google review content is never persisted."""
-    settings = get_settings()
-    db = get_user_db(request)
-    listing = db.table('properties').select('id,name,address,locality,city').eq('id', property_id).eq('published', True).maybe_single().execute().data
-    if not listing:
-        raise HTTPException(404, 'Published property not found.')
-    query = ' '.join(filter(None, [listing.get('name'), listing.get('address'), listing.get('locality'), listing.get('city')]))
-    maps_search_url = f'https://www.google.com/maps/search/?api=1&query={quote_plus(query)}'
-    if not settings.google_maps_api_key:
-        return {'configured': False, 'maps_url': maps_search_url, 'message': 'Google Places API is not configured. Open Google Maps to check this listing.'}
-
-    headers = {'X-Goog-Api-Key': settings.google_maps_api_key, 'Content-Type': 'application/json'}
-    timeout = httpx.Timeout(15.0, connect=5.0)
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            search = await client.post(
-                GOOGLE_PLACES_SEARCH,
-                headers={**headers, 'X-Goog-FieldMask': 'places.id,places.displayName,places.formattedAddress,places.googleMapsUri'},
-                json={'textQuery': query, 'pageSize': 1, 'languageCode': 'en', 'regionCode': 'IN'},
-            )
-            search.raise_for_status()
-            places = search.json().get('places') or []
-            if not places:
-                return {'configured': True, 'matched': False, 'maps_url': maps_search_url, 'reviews': []}
-            place = places[0]
-            place_id = place.get('id')
-            if not place_id:
-                raise HTTPException(502, 'Google Places did not return a place identifier.')
-            place_address = str(place.get('formattedAddress') or '')
-            locality = ' '.join((listing.get('locality') or '').lower().split())
-            normalized_place_address = ' '.join(place_address.lower().split())
-            stop_words = {'the', 'pg', 'hostel', 'stay', 'living', 'rooms', 'house', 'nest', 'home', 'guest', 'delhi'}
-            name_tokens = {word for word in re.findall(r'[a-z0-9]+', (listing.get('name') or '').lower()) if len(word) > 2 and word not in stop_words}
-            place_name = str((place.get('displayName') or {}).get('text') or '')
-            place_tokens = set(re.findall(r'[a-z0-9]+', place_name.lower()))
-            locality_matches = not locality or locality in normalized_place_address
-            name_matches = not name_tokens or bool(name_tokens & place_tokens)
-            if not locality_matches or not name_matches:
-                return {
-                    'configured': True,
-                    'matched': False,
-                    'candidate_name': place_name,
-                    'candidate_address': place_address,
-                    'maps_url': place.get('googleMapsUri') or maps_search_url,
-                    'message': 'Google returned a possible listing, but its address did not match the SafeStay locality. Check the candidate in Google Maps before trusting its reviews.',
-                    'reviews': [],
-                }
-            details = await client.get(
-                GOOGLE_PLACES_BASE + quote(place_id, safe=''),
-                headers={**headers, 'X-Goog-FieldMask': 'id,displayName,formattedAddress,rating,userRatingCount,reviews,googleMapsUri'},
-            )
-            details.raise_for_status()
-            data = details.json()
-    except httpx.HTTPStatusError as exc:
-        # Do not expose provider payloads or API-key diagnostics to public clients.
-        code = exc.response.status_code
-        if code in (400, 401, 403):
-            raise HTTPException(503, 'Google Places is unavailable. Check that Places API (New), billing and the server key are configured.') from exc
-        raise HTTPException(502, f'Google Places returned HTTP {code}.') from exc
-    except httpx.RequestError as exc:
-        raise HTTPException(503, 'Google Places could not be reached.') from exc
-
-    reviews = []
-    for review in data.get('reviews') or []:
-        author = review.get('authorAttribution') or {}
-        text_obj = review.get('text') or {}
-        reviews.append({
-            'rating': review.get('rating'),
-            'text': text_obj.get('text') or '',
-            'language_code': text_obj.get('languageCode'),
-            'published': review.get('relativePublishTimeDescription') or '',
-            'author_name': author.get('displayName') or 'Google Maps contributor',
-            'author_url': author.get('uri'),
-            'author_photo_url': author.get('photoUri'),
-            'review_url': review.get('googleMapsUri') or data.get('googleMapsUri'),
-        })
-    return {
-        'configured': True,
-        'matched': True,
-        'place_name': (data.get('displayName') or {}).get('text') or '',
-        'formatted_address': data.get('formattedAddress') or '',
-        'rating': data.get('rating'),
-        'review_count': data.get('userRatingCount'),
-        'maps_url': data.get('googleMapsUri') or maps_search_url,
-        'reviews': reviews[:5],
-    }
 
 
 @router.post('/property/{property_id}/scan', status_code=status.HTTP_202_ACCEPTED)

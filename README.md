@@ -44,8 +44,7 @@ supabase/migrations/         Schema, RLS, storage, resident and chat workflows
 - Node.js 20+ and npm
 - Python 3.11+
 - A Supabase project
-- Optional: a Google Places API key with billing enabled, an authorized Reddit OAuth application and an OpenAI-compatible vision endpoint
-
+- Optional: an authorized Reddit OAuth application and an OpenAI-compatible vision endpoint. Google reviews open as a Google Maps link; no Google API key or billing setup is used.
 ## Supabase values you need
 
 Frontend `.env.local`:
@@ -122,17 +121,12 @@ Do not expose the admin dashboard before an authorized admin account exists.
 - **Reddit:** Reddit search links work without credentials. Do not collect post content with TinyFish or the Reddit API for this commercial app unless Reddit explicitly approves the use; after approval, configure the OAuth client ID/secret and set `REDDIT_DATA_API_APPROVED=true`. The adapter labels returned posts as third-party content.
 - **Vision:** Set `VISION_API_URL`, `VISION_API_KEY` and `VISION_MODEL` in `backend/.env`. The endpoint must accept an OpenAI-compatible `/chat/completions` request with image input. A user must explicitly accept that their chosen photo may be sent to this provider. If absent, the photo can still be stored privately and the UI reports that analysis is unavailable.
 - **TinyFish:** Set `TINYFISH_API_KEY` in `backend/.env`. The key stays on the backend and is sent in TinyFish's `X-API-Key` header. Scans use TinySearch and TinyFetch; results are source leads and do not establish legal compliance.
-- **Google reviews:** Enable Places API (New) and billing in Google Cloud, then set a server-restricted `GOOGLE_MAPS_API_KEY` in `backend/.env`. SafeStay requests at most five current reviews when a user asks to load them; review text is not stored, attribution is shown, and each review links back to Google Maps. A locality mismatch suppresses review display and directs users to check the candidate listing.
+- **Google reviews:** SafeStay opens the listing search in Google Maps so users can read reviews there. TinyFish does not collect Google review content, and SafeStay does not require a Google API key or billing. TinyFish continues scanning eligible official, property and other review sources.
 - **Government records:** Delhi MCD, Delhi Fire Service, Delhi Revenue/DORIS and eCourts pages are reference sources. TinyFish can surface public links and PDFs, but users and reviewers must confirm the exact property, document validity and applicability.
 
-### Google Cloud setup for reviews
+### Google Maps review link
 
-1. Create or select a project in Google Cloud Console and enable billing for that project.
-2. In **APIs & Services → Library**, enable **Places API (New)**.
-3. In **APIs & Services → Credentials**, create an API key. Restrict API access to Places API. Once deployed, also restrict the key to the backend server's fixed egress IP where available.
-4. Put the key in `GOOGLE_MAPS_API_KEY` in `backend/.env`, restart the backend, and use **Load Google reviews** on a property page.
-
-The app does not need the Maps JavaScript API for this feature. Each manual load makes a Text Search request and a Place Details request. Google bills based on the requested fields; Place Details with reviews is in the Enterprise + Atmosphere tier, and returns at most five reviews. Set a billing budget and API quota in Google Cloud before enabling it publicly.
+Property pages open Google Maps search in a new tab for reviews. SafeStay does not call Google Places API or collect Google review text.
 
 ## Build and deploy
 
