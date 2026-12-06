@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     google_maps_api_key: str = ''
     vision_api_url: str = ''
     vision_api_key: str = ''
-    vision_model: str = 'gpt-4o-mini'
+    vision_model: str = 'gemini-3.5-flash-lite'
     upload_max_mb: int = 10
 
 @lru_cache

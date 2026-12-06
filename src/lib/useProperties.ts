@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
-import { properties as previewProperties, type Property } from '../data'
+import { type Property } from '../data'
 import { isSupabaseConfigured, supabase } from './supabase'
 
 export function useProperties() {
-  const [items, setItems] = useState<Property[]>(isSupabaseConfigured ? [] : previewProperties)
+  const [items, setItems] = useState<Property[]>([])
   const [loading, setLoading] = useState(isSupabaseConfigured)
   const [error, setError] = useState('')
   useEffect(() => {

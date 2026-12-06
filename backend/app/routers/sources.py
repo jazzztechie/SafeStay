@@ -1,29 +1,76 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote_plus, urlparse
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from supabase import Client
 
 from app.config import get_settings
 from app.db import get_user_db
+from app.services.scan_analyzer import (
+    analyze_scan_results,
+    is_useful_photo_url,
+    synthesize_with_gemini,
+)
 
 router = APIRouter(prefix='/sources', tags=['web sources'])
 TINYFISH_SEARCH = 'https://api.search.tinyfish.ai'
 TINYFISH_FETCH = 'https://api.fetch.tinyfish.ai'
+NOMINATIM_REVERSE = 'https://nominatim.openstreetmap.org/reverse'
 SCAN_FRESH_DAYS = 180
-MAX_FETCH_URLS = 10
+MAX_FETCH_URLS = 9
+
+STOP_TOKENS = {
+    'hostel', 'pg', 'paying', 'guest', 'accommodation', 'stay', 'boys', 'girls',
+    'co', 'living', 'coliving', 'of', 'in', 'the', 'near', 'at', 'for', 'and', 'delhi', 'new',
+}
+
+INSTITUTE_ALIASES: dict[str, tuple[str, ...]] = {
+    'igdtuw': ('igdtuw', 'indira gandhi delhi technical', 'indira gandhi institute'),
+    'nsut': ('nsut', 'nsit', 'netaji subhas'),
+    'dtu': ('dtu', 'delhi technological university', 'dce'),
+    'msit': ('msit', 'maharaja surajmal', 'surajmal', 'msi'),
+    'mait': ('mait', 'maharaja agrasen'),
+    'bpit': ('bpit', 'bhagwan parshuram'),
+    'usict': ('usict', 'ggsipu', 'guru gobind singh indraprastha'),
+    'iiitd': ('iiitd', 'iiit delhi', 'indraprastha institute of information technology'),
+    'iitd': ('iitd', 'iit delhi'),
+    'jnu': ('jnu', 'jawaharlal nehru university'),
+    'jamia': ('jamia', 'jmi', 'jamia millia'),
+    'du': ('delhi university', 'university of delhi'),
+    'aud': ('aud.delhi.gov.in', 'ambedkar university'),
+}
 
 
 class DiscoveryInput(BaseModel):
     name: str = Field(min_length=2, max_length=160)
-    locality: str = Field(min_length=2, max_length=100)
+    locality: str = Field(default='', max_length=100)
     city: str = Field(default='Delhi', min_length=2, max_length=100)
     address: str | None = Field(default=None, max_length=500)
+    property_id: str | None = None
+    force_refresh: bool = False
+
+
+class NearbySearchInput(BaseModel):
+    locality: str = Field(min_length=2, max_length=120)
+    city: str = Field(default='Delhi', min_length=2, max_length=100)
+
+
+def _optional_user_id(request: Request, db: Client) -> str | None:
+    auth = request.headers.get('authorization', '')
+    token = auth.removeprefix('Bearer ').strip()
+    if not token:
+        return None
+    try:
+        user = db.auth.get_user(token).user
+        return user.id if user else None
+    except Exception:
+        return None
 
 
 def _staff_db(request: Request) -> tuple[Client, str, str]:
@@ -60,12 +107,13 @@ def _source_type(url: str) -> str:
         return 'reddit'
     if host == 'google.com' or host.endswith('.google.com') or host == 'maps.google.com':
         return 'google'
-    if host.endswith('.gov.in') or host.endswith('.nic.in') or host.endswith('.delhi.gov.in'):
+    if host.endswith('.gov.in') or host.endswith('.nic.in') or host.endswith('.delhi.gov.in') or host.endswith('.ac.in'):
         return 'official'
     if any(token in host for token in (
         'tripadvisor.', 'justdial.', 'mouthshut.', 'magicbricks.', '99acres.',
         'booking.com', 'hostelworld.', 'agoda.', 'goibibo.', 'makemytrip.',
-        'trustpilot.', 'housing.com', 'facebook.com', 'yelp.',
+        'trustpilot.', 'housing.com', 'facebook.com', 'yelp.', 'sulekha.', 'nobroker.',
+        'shiksha.', 'collegedunia.', 'zollege.', 'collegebatch.', 'careers360.',
     )):
         return 'review_platform'
     return 'other'
@@ -83,47 +131,248 @@ def _looks_like_pdf(url: str) -> bool:
 def _document_category(title: str, excerpt: str) -> str:
     text = f'{title} {excerpt}'.lower()
     for needles, label in (
-        (('fire safety', 'fire noc', 'fire certificate', 'fire no objection'), 'Fire safety'),
-        (('building plan', 'building approval', 'sanctioned plan', 'occupancy certificate'), 'Building approval'),
+        (('fire safety', 'fire noc', 'fire certificate', 'fire no objection', 'dfs.delhi', 'firefighting'), 'Fire safety'),
+        (('building plan', 'building approval', 'sanctioned plan', 'occupancy certificate', 'completion certificate'), 'Building approval'),
         (('lodging', 'boarding establishment', 'trade license', 'trade licence'), 'Lodging or trade licence'),
-        (('registration certificate', 'registration number', 'gstin'), 'Registration'),
+        (('fssai', 'food safety', 'hygiene', 'sanitation'), 'Food / hygiene'),
+        (('ecourts', 'court', 'sealing', 'demolition', 'notice', 'w.p.(c)'), 'Legal / enforcement'),
+        (('mandatory disclosure', 'aqar', 'information bulletin', 'brochure', 'allotment', 'hostel fee'), 'Official brochure / disclosure'),
+        (('registration certificate', 'registration number', 'gstin', 'property tax'), 'Registration / tax'),
     ):
         if any(needle in text for needle in needles):
             return label
     return 'Public document'
 
 
+def _google_maps_url(name: str, address: str | None, locality: str, city: str) -> str:
+    parts = [p for p in (name, address, locality, city) if p]
+    return f'https://www.google.com/maps/search/?api=1&query={quote_plus(" ".join(parts))}'
+
+
+def _is_fresh(started_at: str, days: int = SCAN_FRESH_DAYS) -> bool:
+    try:
+        started = datetime.fromisoformat(started_at.replace('Z', '+00:00'))
+        return datetime.now(timezone.utc) - started < timedelta(days=days)
+    except Exception:
+        return False
+
+
+def _core_tokens(name: str) -> list[str]:
+    words = re.findall(r'[a-zA-Z0-9]+', name.lower())
+    tokens = [w for w in words if len(w) >= 2 and w not in STOP_TOKENS]
+    expanded = list(tokens)
+    if 'pratap' in tokens and 'mahendra' not in expanded:
+        expanded.append('mahendra')
+    if 'msit' in tokens:
+        expanded.extend(['surajmal', 'msi'])
+    for inst, aliases in INSTITUTE_ALIASES.items():
+        if inst in tokens:
+            for alias in aliases:
+                for part in re.findall(r'[a-zA-Z0-9]+', alias):
+                    if part not in STOP_TOKENS and part not in expanded:
+                        expanded.append(part)
+    return list(dict.fromkeys(expanded))
+
+
+def _detect_target_institutes(name: str, locality: str = '') -> set[str]:
+    text = f'{name} {locality}'.lower()
+    found: set[str] = set()
+    for inst, aliases in INSTITUTE_ALIASES.items():
+        for alias in aliases:
+            if re.search(rf'\b{re.escape(alias)}\b', text):
+                found.add(inst)
+                break
+    return found
+
+
+def _blob_mentions_institute(blob_lower: str, inst: str) -> bool:
+    for alias in INSTITUTE_ALIASES.get(inst, ()):
+        if re.search(rf'\b{re.escape(alias)}\b', blob_lower):
+            return True
+    return False
+
+
+def _is_source_disambiguated(name: str, locality: str, url: str, title: str, excerpt: str) -> bool:
+    target_insts = _detect_target_institutes(name, locality)
+    if not target_insts:
+        return True
+    url_title = f'{url} {title}'.lower()
+    full_blob = f'{url_title} {excerpt}'.lower()
+    has_target_in_header = any(_blob_mentions_institute(url_title, inst) for inst in target_insts)
+    has_target_anywhere = any(_blob_mentions_institute(full_blob, inst) for inst in target_insts)
+
+    for other_inst in INSTITUTE_ALIASES:
+        if other_inst in target_insts:
+            continue
+        if _blob_mentions_institute(url_title, other_inst) and not has_target_in_header:
+            return False
+        if _blob_mentions_institute(full_blob, other_inst) and not has_target_anywhere:
+            return False
+    return True
+
+
+def _is_relevant_reddit(name: str, item: dict, locality: str = '') -> bool:
+    url = (item.get('url') or item.get('link') or '').lower()
+    title = (item.get('title') or '').lower()
+    snippet = (item.get('snippet') or item.get('description') or '').lower()
+    if not _is_source_disambiguated(name, locality, url, title, snippet):
+        return False
+
+    blob = f'{url} {title} {snippet}'
+    target_insts = _detect_target_institutes(name, locality)
+    raw_tokens = [w for w in re.findall(r'[a-zA-Z0-9]+', name.lower()) if len(w) >= 2 and w not in STOP_TOKENS]
+    if not raw_tokens:
+        return True
+
+    if target_insts:
+        has_inst = any(_blob_mentions_institute(blob, inst) for inst in target_insts)
+        if not has_inst:
+            return False
+        # Require either specific hostel token OR hostel/fee/mess context for that institute.
+        non_inst_tokens = [t for t in raw_tokens if t not in target_insts]
+        if any(re.search(rf'\b{re.escape(tok)}\b', blob) for tok in non_inst_tokens):
+            return True
+        return any(w in blob for w in ('hostel', 'pg', 'fee', 'fees', 'mess', 'room', 'allotment', 'curfew', 'infra'))
+
+    expanded = _core_tokens(name)
+    hits = sum(1 for tok in expanded if re.search(rf'\b{re.escape(tok)}\b', blob))
+    return hits >= min(2, len(raw_tokens))
+
+
+def _build_search_queries(name: str, address: str, locality: str, city: str) -> list[tuple[str, str]]:
+    area = ' '.join(p for p in (locality, city) if p)
+    tokens = _core_tokens(name)
+    target_insts = _detect_target_institutes(name, locality)
+    alias_parts: list[str] = []
+    if 'pratap' in tokens:
+        alias_parts.append('"Raja Mahendra Pratap"')
+    for inst in sorted(target_insts):
+        aliases = INSTITUTE_ALIASES.get(inst, ())
+        if len(aliases) > 1:
+            alias_parts.append(f'"{aliases[1]}"')
+    alias_hint = ' '.join(alias_parts[:2])
+
+    reddit_anchors = [f'"{name}"']
+    if target_insts:
+        inst = next(iter(sorted(target_insts)))
+        non_inst = ' '.join(w for w in re.findall(r'[a-zA-Z0-9]+', name.lower()) if w not in STOP_TOKENS and w not in target_insts)
+        if non_inst:
+            reddit_anchors.append(f'("{non_inst}" AND "{inst.upper()}")')
+        reddit_anchors.append(f'"{inst.upper()} hostel"')
+    else:
+        for tok in tokens[:2]:
+            if tok not in name.lower():
+                reddit_anchors.append(f'"{tok}"')
+    reddit_terms = ' OR '.join(reddit_anchors[:3])
+    identity = f'"{name}" "{address}" {area}'.strip() if address else f'"{name}" {area}'.strip()
+
+    queries = [
+        (f'site:dfs.delhi.gov.in OR site:mcdonline.nic.in OR site:delhi.gov.in "{name}" {alias_hint} {locality} fire NOC building plan', 'official'),
+        (f'{identity} {alias_hint} official hostel brochure fee structure charges rules allotment pdf', 'official'),
+        (f'{identity} {alias_hint} fire safety mandatory disclosure court case enforcement FSSAI hygiene', 'official'),
+        (f'"{name}" {alias_hint} {area} hostel rooms fees mess food facilities campus gallery photos', 'property_site'),
+        (f'"{name}" {alias_hint} {area} hostel PG reviews fees Shiksha Collegedunia Zollege Justdial', 'review_platform'),
+        (f'site:reddit.com ({reddit_terms}) hostel OR PG OR room OR mess OR curfew OR review', 'reddit'),
+        (f'site:reddit.com ({reddit_terms}) (hostel fees OR mess fees OR annual fee OR total fee)', 'reddit'),
+    ]
+    return queries
+
+
+def _canonical_hostel_key(name: str, analysis: dict | None = None, locality: str = '') -> str:
+    official = ((analysis or {}).get('official_identity') or {}).get('official_name') or ''
+    combined = f'{name} {official} {locality}'.lower()
+    insts = _detect_target_institutes(combined)
+    primary_source = official or name
+    head = re.split(r'[,(\-–]', primary_source)[0]
+    head = re.sub(r'\bof\b.*$', '', head, flags=re.IGNORECASE).strip() or name
+    raw_words = re.findall(r'[a-zA-Z0-9]+', head.lower())
+    inst_words: set[str] = set()
+    for inst in insts:
+        for alias in INSTITUTE_ALIASES.get(inst, ()):
+            inst_words.update(re.findall(r'[a-zA-Z0-9]+', alias.lower()))
+    noise = STOP_TOKENS | inst_words | {'university', 'institute', 'college', 'technical', 'women', 'girls', 'boys', 'campus', 'raja', 'maharaja', 'mahendra'}
+    hostel_tokens = {w for w in raw_words if len(w) >= 2 and w not in noise}
+    if not hostel_tokens:
+        hostel_tokens = {w for w in re.findall(r'[a-zA-Z0-9]+', name.lower()) if len(w) >= 2 and w not in noise}
+    parts = sorted(hostel_tokens) + sorted(insts)
+    if not parts and locality:
+        parts = sorted(w for w in re.findall(r'[a-zA-Z0-9]+', locality.lower()) if len(w) >= 2 and w not in STOP_TOKENS)
+    return ' '.join(parts) or name.strip().lower()
+
+
+def _load_scan_bundle(db: Client, scan: dict) -> dict:
+    scan_id = scan['id']
+    sources = db.table('property_sources').select(
+        'id,source_type,site_name,title,source_url,excerpt,retrieved_at,match_status,metadata'
+    ).eq('scan_id', scan_id).order('retrieved_at', desc=True).limit(120).execute().data or []
+    documents = db.table('property_documents').select(
+        'id,source_id,title,document_type,document_url,source_url,retrieved_at,match_status'
+    ).eq('scan_id', scan_id).order('retrieved_at', desc=True).limit(60).execute().data or []
+    gmaps = _google_maps_url(
+        scan.get('search_name') or '',
+        scan.get('search_address'),
+        scan.get('search_locality') or '',
+        scan.get('search_city') or 'Delhi',
+    )
+    analysis = scan.get('analysis') or {}
+    if not analysis and scan.get('status') in ('completed', 'partial'):
+        analysis = analyze_scan_results(
+            scan.get('search_name') or 'Property',
+            scan.get('search_locality') or '',
+            scan.get('search_city') or 'Delhi',
+            sources,
+            documents,
+            gmaps,
+        )
+    return {
+        **scan,
+        'sources': sources,
+        'documents': documents,
+        'analysis': analysis,
+        'google_maps_url': gmaps,
+    }
+
+
 async def _search(client: httpx.AsyncClient, api_key: str, query: str) -> list[dict]:
-    response = await client.get(TINYFISH_SEARCH, params={'query': query, 'location': 'IN', 'language': 'en', 'purpose': 'Find source-linked public information and official accommodation documents for a SafeStay Delhi hostel or PG listing.'}, headers={'X-API-Key': api_key})
+    response = await client.get(
+        TINYFISH_SEARCH,
+        params={
+            'query': query,
+            'location': 'IN',
+            'language': 'en',
+            'purpose': 'Find official Delhi safety PDFs, hostel fee/room/food details, reviews, and relevant Reddit threads.',
+        },
+        headers={'X-API-Key': api_key},
+        timeout=14.0,
+    )
     response.raise_for_status()
-    data = response.json()
-    return data.get('results') or []
+    return response.json().get('results') or []
 
 
 async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_row: dict) -> None:
     settings = get_settings()
     if not settings.tinyfish_api_key:
-        db.table('property_scans').update({'status': 'failed', 'error_summary': 'TinyFish API key is not configured on the backend.', 'completed_at': datetime.now(timezone.utc).isoformat()}).eq('id', scan_id).execute()
+        db.table('property_scans').update({
+            'status': 'failed',
+            'error_summary': 'TinyFish API key is not configured on the backend.',
+            'completed_at': datetime.now(timezone.utc).isoformat(),
+        }).eq('id', scan_id).execute()
         return
 
-    name = property_row.get('name') or property_row.get('search_name') or ''
-    address = property_row.get('address') or property_row.get('search_address') or ''
-    locality = property_row.get('locality') or property_row.get('search_locality') or ''
-    city = property_row.get('city') or property_row.get('search_city') or 'Delhi'
-    identity = f'"{name}" "{address}" {locality} {city}'.strip()
-    queries = [
-        (f'{identity} fire safety NOC fire certificate Delhi official', 'official'),
-        (f'site:dfs.delhi.gov.in OR site:delhi.gov.in "{name}" fire NOC certificate {locality} Delhi', 'official'),
-        (f'{identity} building plan approval lodging boarding license Delhi official', 'official'),
-        (f'site:mcdonline.nic.in OR site:mcd.gov.in OR site:dda.gov.in "{name}" building plan occupancy certificate {locality}', 'official'),
-        (f'{identity} court case enforcement notice municipal authority Delhi', 'official'),
-        (f'{identity} official website PG hostel photos rent amenities', 'property_site'),
-        (f'{identity} hostel PG reviews discussion Delhi independent', 'other'),
-    ]
+    name = (property_row.get('name') or property_row.get('search_name') or '').strip()
+    address = (property_row.get('address') or property_row.get('search_address') or '').strip()
+    locality = (property_row.get('locality') or property_row.get('search_locality') or '').strip()
+    city = (property_row.get('city') or property_row.get('search_city') or 'Delhi').strip() or 'Delhi'
+    gmaps = _google_maps_url(name, address, locality, city)
+    queries = _build_search_queries(name, address, locality, city)
+
     try:
-        timeout = httpx.Timeout(155.0, connect=10.0)
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            search_results = await asyncio.gather(*(_search(client, settings.tinyfish_api_key, query) for query, _ in queries), return_exceptions=True)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(28.0, connect=6.0), follow_redirects=True) as client:
+            # Stage 1 (~3-6s): Parallel TinyFish Search
+            search_results = await asyncio.gather(
+                *(_search(client, settings.tinyfish_api_key, query) for query, _ in queries),
+                return_exceptions=True,
+            )
             entries: dict[str, dict] = {}
             failures = 0
             for (query, preferred_type), result in zip(queries, search_results):
@@ -135,119 +384,463 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                     if not url:
                         continue
                     kind = _source_type(url)
-                    if kind in ('google', 'reddit'):
-                        # Google review content is provided through Places on demand. Reddit content
-                        # requires explicit platform permission for collection; the UI links to Reddit.
+                    if kind == 'google':
                         continue
-                    old = entries.get(url)
-                    entries[url] = {
-                        'url': url,
-                        'title': str(item.get('title') or 'Untitled result')[:300],
-                        'excerpt': str(item.get('snippet') or item.get('description') or '')[:1000],
-                        'site_name': str(item.get('site_name') or '')[:200],
-                        'source_type': preferred_type if kind == 'other' and preferred_type == 'property_site' else kind,
-                        'search_query': query[:500],
-                        'pdf_url': _safe_http_url(item.get('pdf_url')),
-                        'retrieved_at': datetime.now(timezone.utc).isoformat(),
-                    } if old is None else old
+                    raw_title = str(item.get('title') or '')
+                    raw_snippet = str(item.get('snippet') or item.get('description') or '')
+                    if kind == 'reddit':
+                        if not _is_relevant_reddit(name, item, locality):
+                            continue
+                    elif not _is_source_disambiguated(name, locality, url, raw_title, raw_snippet):
+                        continue
+                    resolved_type = preferred_type if kind == 'other' and preferred_type in ('property_site', 'review_platform', 'official') else kind
+                    if url not in entries:
+                        entries[url] = {
+                            'url': url,
+                            'title': str(item.get('title') or 'Untitled result')[:300],
+                            'excerpt': str(item.get('snippet') or item.get('description') or '')[:1000],
+                            'full_text': '',
+                            'site_name': str(item.get('site_name') or urlparse(url).hostname or '')[:200],
+                            'source_type': resolved_type,
+                            'search_query': query[:500],
+                            'pdf_url': _safe_http_url(item.get('pdf_url')),
+                            'retrieved_at': datetime.now(timezone.utc).isoformat(),
+                            'image_urls': [],
+                        }
 
-            # Fetch across source categories so government-heavy results do not crowd out
-            # the property site, resident discussions, and independent review platforms.
-            source_buckets: dict[str, list[str]] = {}
-            for url, entry in entries.items():
-                source_buckets.setdefault(entry['source_type'], []).append(url)
-            fetch_urls: list[str] = []
-            while len(fetch_urls) < MAX_FETCH_URLS and any(source_buckets.values()):
-                for bucket in source_buckets.values():
-                    if bucket and len(fetch_urls) < MAX_FETCH_URLS:
-                        fetch_urls.append(bucket.pop(0))
-            fetch_results: list[dict] = []
-            if fetch_urls:
-                try:
-                    response = await client.post(TINYFISH_FETCH, headers={'X-API-Key': settings.tinyfish_api_key}, json={
-                        'urls': fetch_urls,
-                        'format': 'markdown',
-                        'links': True,
-                        'image_links': True,
-                        'purpose': 'Find source-linked public information and official accommodation documents for a SafeStay Delhi hostel or PG listing.',
-                        'per_url_timeout_ms': 45000,
-                        'ttl': 0,
-                    })
-                    response.raise_for_status()
-                    fetch_body = response.json()
-                    fetch_results = fetch_body.get('results') or []
-                    failures += len(fetch_body.get('errors') or [])
-                except httpx.HTTPError:
-                    # Search leads are still useful when a source blocks or times out during page fetch.
-                    failures += len(fetch_urls)
-
-            for fetched in fetch_results:
-                url = _safe_http_url(fetched.get('url'))
-                if not url or url not in entries or _source_type(url) == 'google':
-                    continue
-                text = str(fetched.get('text') or '')
-                if text:
-                    entries[url]['excerpt'] = text[:1200]
-                    entries[url]['title'] = str(fetched.get('title') or entries[url]['title'])[:300]
-                entries[url]['fetched'] = True
-                entries[url]['image_urls'] = [x for x in (fetched.get('image_links') or []) if isinstance(x, str) and x.startswith('https://')][:20]
-
+            # Persist Stage 1 immediately so the UI can stream sources & Reddit leads while Fetch runs.
             source_for_url: dict[str, str] = {}
+            inserted_sources: list[dict] = []
             for item in entries.values():
                 row = {
                     'property_id': property_id,
                     'scan_id': scan_id,
                     'source_type': item['source_type'],
-                    'site_name': item['site_name'] or (urlparse(item['url']).hostname or ''),
+                    'site_name': item['site_name'],
                     'title': item['title'],
                     'source_url': item['url'],
                     'excerpt': item['excerpt'],
                     'search_query': item['search_query'],
                     'match_status': 'unreviewed',
                     'retrieved_at': item['retrieved_at'],
-                    'metadata': {'fetched': item.get('fetched', False), 'image_urls': item.get('image_urls', [])},
+                    'metadata': {'fetched': False, 'image_urls': []},
                 }
                 saved = db.table('property_sources').insert(row).execute().data
                 if saved:
                     source_for_url[item['url']] = saved[0]['id']
+                inserted_sources.append({**row, 'full_text': ''})
 
-            document_rows = []
+            seen_pdf_urls: set[str] = set()
+            initial_docs: list[dict] = []
             for item in entries.values():
-                candidates: list[str] = []
-                if _looks_like_pdf(item['url']):
-                    candidates.append(item['url'])
-                if item.get('pdf_url') and _looks_like_pdf(item['pdf_url']):
-                    candidates.append(item['pdf_url'])
-                fetched = next((r for r in fetch_results if r.get('url') == item['url']), {})
+                for candidate_pdf in (item['url'], item.get('pdf_url')):
+                    if candidate_pdf and _looks_like_pdf(candidate_pdf) and candidate_pdf not in seen_pdf_urls:
+                        seen_pdf_urls.add(candidate_pdf)
+                        initial_docs.append({
+                            'property_id': property_id,
+                            'scan_id': scan_id,
+                            'source_id': source_for_url.get(item['url']),
+                            'title': item['title'],
+                            'document_type': _document_category(item['title'], item['excerpt']),
+                            'document_url': candidate_pdf,
+                            'source_url': item['url'],
+                            'retrieved_at': datetime.now(timezone.utc).isoformat(),
+                            'match_status': 'unreviewed',
+                        })
+            if initial_docs:
+                db.table('property_documents').insert(initial_docs).execute()
+
+            stage1_analysis = analyze_scan_results(
+                name, locality, city, inserted_sources, initial_docs, gmaps, stage='fetching',
+            )
+            db.table('property_scans').update({
+                'sources_found': len(entries),
+                'documents_found': len(initial_docs),
+                'analysis': stage1_analysis,
+            }).eq('id', scan_id).execute()
+
+            # Stage 2 (~12-18s): Pick top 9 URLs (official HTML + PDFs, property/gallery photos, reviews, + 3 Reddit threads for quotes & fees).
+            buckets: dict[str, list[str]] = {'official': [], 'property_site': [], 'review_platform': [], 'reddit': [], 'other': []}
+            for url, entry in entries.items():
+                buckets.setdefault(entry['source_type'], buckets['other']).append(url)
+            # Prioritize HTML official pages first (for full fee tables & campus photos), then hostel/fee PDFs.
+            buckets['official'].sort(key=lambda u: (1 if _looks_like_pdf(u) else 0, 0 if any(k in u.lower() for k in ('hostel', 'fee', 'brochure', 'disclosure', 'aqar', 'kaveri')) else 1))
+            buckets['property_site'].sort(key=lambda u: 0 if any(k in u.lower() for k in ('gallery', 'photo', 'hostel', 'campus', 'facility')) else 1)
+            buckets['reddit'].sort(key=lambda u: 0 if any(k in (u + entries[u]['title']).lower() for k in ('fee', 'fees', 'mess', 'review', 'kaveri')) else 1)
+
+            fetch_urls: list[str] = []
+            for u in buckets['official'][:3] + buckets['property_site'][:2] + buckets['review_platform'][:1] + buckets['reddit'][:3]:
+                if u not in fetch_urls:
+                    fetch_urls.append(u)
+            for b in buckets.values():
+                for u in b:
+                    if len(fetch_urls) >= MAX_FETCH_URLS:
+                        break
+                    if u not in fetch_urls:
+                        fetch_urls.append(u)
+
+            fetch_results: list[dict] = []
+            if fetch_urls:
+                try:
+                    response = await client.post(
+                        TINYFISH_FETCH,
+                        headers={'X-API-Key': settings.tinyfish_api_key},
+                        json={
+                            'urls': fetch_urls,
+                            'format': 'markdown',
+                            'links': True,
+                            'image_links': True,
+                            'purpose': 'Extract PG/hostel fees, room capacity, food quality, rules, official PDFs, and hostel images.',
+                            'per_url_timeout_ms': 11000,
+                            'ttl': 0,
+                        },
+                        timeout=36.0,
+                    )
+                    response.raise_for_status()
+                    fetch_body = response.json()
+                    fetch_results = fetch_body.get('results') or []
+                    failures += len(fetch_body.get('errors') or [])
+                except httpx.HTTPError:
+                    failures += len(fetch_urls)
+
+            extra_docs: list[dict] = []
+            for fetched in fetch_results:
+                url = _safe_http_url(fetched.get('url'))
+                if not url or url not in entries or _source_type(url) == 'google':
+                    continue
+                fetched_title = str(fetched.get('title') or '').strip()
+                text = str(fetched.get('text') or '')
+                blocked_page = any(
+                    marker in f'{fetched_title} {text[:300]}'.lower()
+                    for marker in ('prove your humanity', 'access denied', 'attention required', 'just a moment')
+                )
+                if text and not blocked_page:
+                    entries[url]['full_text'] = text[:8000]
+                    entries[url]['excerpt'] = text[:1200]
+                    if fetched_title:
+                        entries[url]['title'] = fetched_title[:300]
+                if entries[url]['source_type'] == 'reddit':
+                    entries[url]['image_urls'] = []
+                else:
+                    imgs = [x for x in (fetched.get('image_links') or []) if is_useful_photo_url(x)][:12]
+                    entries[url]['image_urls'] = imgs
+
                 for link in fetched.get('links') or []:
-                    link_url = _safe_http_url(link if isinstance(link, str) else link.get('url') or link.get('href') if isinstance(link, dict) else None)
-                    if link_url and _looks_like_pdf(link_url):
-                        candidates.append(link_url)
-                for pdf_url in dict.fromkeys(candidates):
-                    document_rows.append({
-                        'property_id': property_id,
-                        'scan_id': scan_id,
-                        'source_id': source_for_url.get(item['url']),
-                        'title': item['title'],
-                        'document_type': _document_category(item['title'], item['excerpt']),
-                        'document_url': pdf_url,
-                        'source_url': item['url'],
-                        'retrieved_at': datetime.now(timezone.utc).isoformat(),
-                        'match_status': 'unreviewed',
-                    })
-            if document_rows:
-                db.table('property_documents').insert(document_rows).execute()
+                    link_url = _safe_http_url(
+                        link if isinstance(link, str) else (link.get('url') or link.get('href') if isinstance(link, dict) else None)
+                    )
+                    if link_url and _looks_like_pdf(link_url) and link_url not in seen_pdf_urls:
+                        seen_pdf_urls.add(link_url)
+                        extra_docs.append({
+                            'property_id': property_id,
+                            'scan_id': scan_id,
+                            'source_id': source_for_url.get(url),
+                            'title': entries[url]['title'],
+                            'document_type': _document_category(entries[url]['title'], entries[url]['excerpt']),
+                            'document_url': link_url,
+                            'source_url': url,
+                            'retrieved_at': datetime.now(timezone.utc).isoformat(),
+                            'match_status': 'unreviewed',
+                        })
+
+            if extra_docs:
+                db.table('property_documents').insert(extra_docs).execute()
+
+            all_docs = initial_docs + extra_docs
+            # Refresh source list with full_text + images for Gemini synthesis
+            enriched_sources = []
+            for item in entries.values():
+                enriched_sources.append({
+                    'source_type': item['source_type'],
+                    'site_name': item['site_name'],
+                    'title': item['title'],
+                    'source_url': item['url'],
+                    'excerpt': item['excerpt'],
+                    'full_text': item.get('full_text', ''),
+                    'retrieved_at': item['retrieved_at'],
+                    'metadata': {'fetched': bool(item.get('full_text')), 'image_urls': item.get('image_urls', [])},
+                })
+
+            baseline = analyze_scan_results(
+                name, locality, city, enriched_sources, all_docs, gmaps, stage='analyzing',
+            )
+            db.table('property_scans').update({
+                'documents_found': len(all_docs),
+                'analysis': baseline,
+            }).eq('id', scan_id).execute()
+
+            # Stage 3 (~4-12s): Gemini structured synthesis across all fetched docs, PDFs, reviews & Reddit
+            final_analysis = await synthesize_with_gemini(
+                name, locality, city, enriched_sources, all_docs, gmaps, baseline,
+            )
 
         db.table('property_scans').update({
             'status': 'completed' if failures == 0 else 'partial',
             'completed_at': datetime.now(timezone.utc).isoformat(),
             'sources_found': len(entries),
-            'documents_found': len(document_rows),
+            'documents_found': len(all_docs),
             'search_failures': failures,
+            'analysis': final_analysis,
         }).eq('id', scan_id).execute()
     except Exception as exc:
-        # Keep provider response bodies and request headers out of logs and client-visible errors.
-        db.table('property_scans').update({'status': 'failed', 'error_summary': f'Web source scan failed ({type(exc).__name__}).', 'completed_at': datetime.now(timezone.utc).isoformat()}).eq('id', scan_id).execute()
+        db.table('property_scans').update({
+            'status': 'failed',
+            'error_summary': f'Web source scan failed ({type(exc).__name__}).',
+            'completed_at': datetime.now(timezone.utc).isoformat(),
+        }).eq('id', scan_id).execute()
+
+
+@router.get('/reverse-geocode')
+async def reverse_geocode(
+    lat: float = Query(..., ge=-90, le=90),
+    lng: float = Query(..., ge=-180, le=180),
+):
+    """Resolve GPS coordinates into locality and city using OpenStreetMap Nominatim ($0, no API key)."""
+    timeout = httpx.Timeout(10.0, connect=4.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, headers={'User-Agent': 'SafeStay/0.1 (student accommodation research)'}) as client:
+            response = await client.get(
+                NOMINATIM_REVERSE,
+                params={'format': 'jsonv2', 'lat': lat, 'lon': lng, 'zoom': 15, 'addressdetails': 1},
+            )
+            response.raise_for_status()
+            data = response.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, 'Could not resolve your current location name.') from exc
+
+    addr = data.get('address') or {}
+    locality = (
+        addr.get('suburb')
+        or addr.get('neighbourhood')
+        or addr.get('quarter')
+        or addr.get('city_district')
+        or addr.get('town')
+        or addr.get('village')
+        or ''
+    )
+    city = addr.get('city') or addr.get('state_district') or addr.get('state') or 'Delhi'
+    return {
+        'locality': locality or city,
+        'city': 'Delhi' if 'delhi' in str(city).lower() or 'new delhi' in str(city).lower() else city,
+        'display_name': data.get('display_name') or '',
+    }
+
+
+@router.get('/public-scans')
+def list_public_scans(
+    request: Request,
+    q: str = Query(default='', max_length=160),
+    locality: str = Query(default='', max_length=100),
+    limit: int = Query(default=24, ge=1, le=50),
+):
+    """Return cached completed/partial public scans from Supabase (DB-first, 180-day window)."""
+    db = get_user_db(request)
+    query = db.table('property_scans').select(
+        'id,property_id,status,started_at,completed_at,sources_found,documents_found,search_failures,search_name,search_address,search_locality,search_city,analysis'
+    ).in_('status', ['completed', 'partial']).neq('search_name', '').order('started_at', desc=True)
+
+    if q.strip():
+        escaped = q.strip().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        query = query.ilike('search_name', f'%{escaped}%')
+    if locality.strip():
+        escaped_loc = locality.strip().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        query = query.ilike('search_locality', f'%{escaped_loc}%')
+
+    rows = query.limit(min(100, limit * 3)).execute().data or []
+    best_by_key: dict[str, dict] = {}
+    for row in rows:
+        raw_name = (row.get('search_name') or '').strip()
+        if not raw_name:
+            continue
+        key = _canonical_hostel_key(raw_name, row.get('analysis'), row.get('search_locality') or '')
+        rank = (
+            1 if row.get('status') == 'completed' else 0,
+            -(row.get('search_failures') or 0),
+            row.get('documents_found') or 0,
+            row.get('sources_found') or 0,
+            row.get('started_at') or '',
+        )
+        prev = best_by_key.get(key)
+        if prev is None or rank > prev['_rank']:
+            best_by_key[key] = {**row, '_rank': rank}
+
+    output: list[dict] = []
+    for row in list(best_by_key.values())[:limit]:
+        row.pop('_rank', None)
+        output.append({
+            **row,
+            'fresh': _is_fresh(row.get('started_at') or ''),
+            'google_maps_url': _google_maps_url(
+                row.get('search_name') or '',
+                row.get('search_address'),
+                row.get('search_locality') or '',
+                row.get('search_city') or 'Delhi',
+            ),
+        })
+    return output
+
+
+@router.post('/nearby')
+async def discover_nearby_pgs(payload: NearbySearchInput, request: Request):
+    """Discover nearby Delhi PGs via TinyFish Search for a locality, flagged with cached scan status."""
+    settings = get_settings()
+    if not settings.tinyfish_api_key:
+        raise HTTPException(503, 'TinyFish API key is not configured on the backend.')
+
+    db = get_user_db(request)
+    locality = payload.locality.strip()
+    city = payload.city.strip() or 'Delhi'
+    escaped_loc = locality.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    cached_rows = db.table('property_scans').select(
+        'id,search_name,search_locality,search_city,started_at,sources_found,documents_found,status'
+    ).ilike('search_locality', f'%{escaped_loc}%').in_('status', ['completed', 'partial']).order('started_at', desc=True).limit(30).execute().data or []
+    cached_by_name = {
+        (r.get('search_name') or '').strip().lower(): r
+        for r in cached_rows
+        if r.get('search_name') and _is_fresh(r.get('started_at') or '')
+    }
+
+    queries = [
+        f'PG hostel in {locality} {city} accommodation',
+        f'best boys girls PG near {locality} {city} rent rooms',
+    ]
+    timeout = httpx.Timeout(20.0, connect=6.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            batches = await asyncio.gather(
+                *(_search(client, settings.tinyfish_api_key, q) for q in queries),
+                return_exceptions=True,
+            )
+    except Exception as exc:
+        raise HTTPException(502, 'Could not search nearby PGs via TinyFish.') from exc
+
+    candidates: list[dict] = []
+    seen_urls: set[str] = set()
+    for batch in batches:
+        if isinstance(batch, Exception):
+            continue
+        for item in batch:
+            url = _result_url(item)
+            if not url or url in seen_urls:
+                continue
+            kind = _source_type(url)
+            if kind == 'google':
+                continue
+            seen_urls.add(url)
+            raw_title = re.sub(r'\$([A-Za-z0-9_]+)', r'\1', str(item.get('title') or '')).strip()
+            if not raw_title:
+                continue
+            clean_name = re.split(r'\s*[|\-–:]\s*', raw_title)[0].strip()[:120] or raw_title[:120]
+            cached = cached_by_name.get(clean_name.lower())
+            candidates.append({
+                'name': clean_name,
+                'title': raw_title[:240],
+                'snippet': str(item.get('snippet') or item.get('description') or '')[:320],
+                'source_url': url,
+                'site_name': str(item.get('site_name') or urlparse(url).hostname or '')[:120],
+                'locality': locality,
+                'city': city,
+                'cached_scan_id': cached['id'] if cached else None,
+                'cached_sources': cached['sources_found'] if cached else 0,
+            })
+            if len(candidates) >= 16:
+                break
+        if len(candidates) >= 16:
+            break
+
+    return {
+        'locality': locality,
+        'city': city,
+        'cached_scans': [r for r in cached_rows if _is_fresh(r.get('started_at') or '')],
+        'candidates': candidates,
+    }
+
+
+@router.post('/public-scan', status_code=status.HTTP_202_ACCEPTED)
+def start_public_scan(payload: DiscoveryInput, request: Request, background_tasks: BackgroundTasks):
+    """Run one TinyFish scan per PG/hostel and reuse cached Supabase results for 180 days."""
+    db = get_user_db(request)
+    if not get_settings().tinyfish_api_key:
+        raise HTTPException(503, 'TinyFish is not configured on the backend.')
+
+    actor = _optional_user_id(request, db)
+    name = payload.name.strip()
+    locality = payload.locality.strip()
+    city = (payload.city or 'Delhi').strip() or 'Delhi'
+    address = (payload.address or '').strip()
+
+    escaped_name = name.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    escaped_city = city.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+    recent_rows = db.table('property_scans').select(
+        'id,property_id,status,started_at,completed_at,sources_found,documents_found,search_failures,error_summary,search_name,search_address,search_locality,search_city,analysis'
+    ).ilike('search_city', escaped_city).in_('status', ['completed', 'partial']).order('started_at', desc=True).limit(30).execute().data or []
+
+    target_key = _canonical_hostel_key(name, None, locality)
+    if not payload.force_refresh:
+        for row in recent_rows:
+            if (row.get('search_failures') or 0) > 4:
+                continue
+            row_name = (row.get('search_name') or '').strip()
+            row_key = _canonical_hostel_key(row_name, row.get('analysis'), row.get('search_locality') or '')
+            if row_name.lower() != name.lower() and row_key != target_key:
+                continue
+            row_loc = (row.get('search_locality') or '').strip().lower()
+            if locality and row_loc and locality.lower() != row_loc and row_key != target_key:
+                continue
+            if _is_fresh(row.get('started_at') or ''):
+                return {
+                    'cached': True,
+                    'running': False,
+                    'scan': _load_scan_bundle(db, row),
+                    'message': 'Loaded saved scan and analysis from SafeStay cache (refreshes every 180 days).',
+                }
+
+    running_rows = db.table('property_scans').select(
+        'id,property_id,status,started_at,search_name,search_locality,search_city'
+    ).ilike('search_name', escaped_name).ilike('search_city', escaped_city).eq('status', 'running').order('started_at', desc=True).limit(1).execute().data or []
+    if running_rows and _is_fresh(running_rows[0].get('started_at') or '', days=1):
+        started = datetime.fromisoformat(running_rows[0]['started_at'].replace('Z', '+00:00'))
+        if datetime.now(timezone.utc) - started < timedelta(minutes=2):
+            return {
+                'cached': True,
+                'running': True,
+                'scan': running_rows[0],
+                'message': 'A scan for this PG/hostel is already running.',
+            }
+
+    candidate = {
+        'search_name': name,
+        'search_address': address,
+        'search_locality': locality,
+        'search_city': city,
+    }
+    scan = db.table('property_scans').insert({
+        'property_id': payload.property_id,
+        'triggered_by': actor,
+        'provider': 'tinyfish',
+        'status': 'running',
+        'scan_kind': 'property',
+        **candidate,
+    }).execute().data[0]
+    background_tasks.add_task(_run_scan, db, payload.property_id, scan['id'], candidate)
+    return {
+        'cached': False,
+        'running': True,
+        'scan': scan,
+        'message': 'TinyFish scan started. Fetching official Delhi records, PG details, reviews, and Reddit threads.',
+    }
+
+
+@router.get('/public-scan/{scan_id}')
+def get_public_scan(scan_id: str, request: Request):
+    db = get_user_db(request)
+    row = db.table('property_scans').select(
+        'id,property_id,status,started_at,completed_at,sources_found,documents_found,search_failures,error_summary,search_name,search_address,search_locality,search_city,analysis'
+    ).eq('id', scan_id).maybe_single().execute().data
+    if not row:
+        raise HTTPException(404, 'Scan not found.')
+    return _load_scan_bundle(db, row)
 
 
 @router.get('/property/{property_id}')
@@ -256,27 +849,41 @@ def property_sources_public(property_id: str, request: Request):
     prop = db.table('properties').select('id').eq('id', property_id).eq('published', True).maybe_single().execute().data
     if not prop:
         raise HTTPException(404, 'Published property not found.')
-    scans = db.table('property_scans').select('id,status,started_at,completed_at,sources_found,documents_found').eq('property_id', property_id).in_('status', ['completed','partial']).order('started_at', desc=True).limit(20).execute().data or []
+    scans = db.table('property_scans').select('id,status,started_at,completed_at,sources_found,documents_found,analysis').eq('property_id', property_id).in_('status', ['completed', 'partial']).order('started_at', desc=True).limit(20).execute().data or []
     sources = db.table('property_sources').select('id,scan_id,source_type,site_name,title,source_url,excerpt,retrieved_at,match_status,metadata').eq('property_id', property_id).order('retrieved_at', desc=True).limit(100).execute().data or []
     documents = db.table('property_documents').select('id,scan_id,source_id,title,document_type,document_url,source_url,retrieved_at,match_status').eq('property_id', property_id).order('retrieved_at', desc=True).limit(50).execute().data or []
     listing = db.table('properties').select('name,address,locality,city').eq('id', property_id).single().execute().data
-    google_query = ' '.join(filter(None, [listing.get('name'), listing.get('address'), listing.get('locality'), listing.get('city')]))
-    return {'scans': scans, 'sources': sources, 'documents': documents, 'google_maps_url': f'https://www.google.com/maps/search/?api=1&query={quote_plus(google_query)}'}
+    gmaps = _google_maps_url(listing.get('name') or '', listing.get('address'), listing.get('locality') or '', listing.get('city') or 'Delhi')
+    latest_analysis = (scans[0].get('analysis') if scans else None) or {}
+    if not latest_analysis and (sources or documents):
+        latest_analysis = analyze_scan_results(
+            listing.get('name') or 'Property',
+            listing.get('locality') or '',
+            listing.get('city') or 'Delhi',
+            sources,
+            documents,
+            gmaps,
+        )
+    return {
+        'scans': scans,
+        'sources': sources,
+        'documents': documents,
+        'analysis': latest_analysis,
+        'google_maps_url': gmaps,
+    }
 
 
 @router.post('/property/{property_id}/scan', status_code=status.HTTP_202_ACCEPTED)
 def start_property_scan(property_id: str, request: Request, background_tasks: BackgroundTasks):
     db, actor, role = _staff_db(request)
     if not get_settings().tinyfish_api_key:
-        raise HTTPException(503, 'TinyFish is not configured. Put a rotated TinyFish key in backend/.env and restart the API.')
+        raise HTTPException(503, 'TinyFish is not configured. Put a TinyFish key in backend/.env and restart the API.')
     property_row = db.table('properties').select('id,name,address,city,locality').eq('id', property_id).maybe_single().execute().data
     if not property_row:
         raise HTTPException(404, 'Property not found.')
-    recent = db.table('property_scans').select('id,status,started_at,sources_found,documents_found').eq('property_id', property_id).in_('status', ['completed','partial']).order('started_at', desc=True).limit(1).execute().data or []
-    if recent:
-        started = datetime.fromisoformat(recent[0]['started_at'].replace('Z', '+00:00'))
-        if datetime.now(timezone.utc) - started < timedelta(days=SCAN_FRESH_DAYS):
-            return {'cached': True, 'scan': recent[0], 'message': 'A completed scan is still fresh. Request the next scan after the semester refresh window.'}
+    recent = db.table('property_scans').select('id,status,started_at,sources_found,documents_found').eq('property_id', property_id).in_('status', ['completed', 'partial']).order('started_at', desc=True).limit(1).execute().data or []
+    if recent and _is_fresh(recent[0]['started_at']):
+        return {'cached': True, 'scan': recent[0], 'message': 'A completed scan is still fresh. Request the next scan after the 180-day refresh window.'}
     running = db.table('property_scans').select('id,status,started_at').eq('property_id', property_id).eq('status', 'running').limit(1).execute().data or []
     if running:
         return {'cached': True, 'scan': running[0], 'message': 'A scan is already running for this property.'}
@@ -298,7 +905,7 @@ def start_property_scan(property_id: str, request: Request, background_tasks: Ba
 def list_discoveries(request: Request):
     db, _, _ = _staff_db(request)
     rows = db.table('property_scans').select(
-        'id,property_id,status,started_at,completed_at,sources_found,documents_found,search_failures,error_summary,search_name,search_address,search_locality,search_city'
+        'id,property_id,status,started_at,completed_at,sources_found,documents_found,search_failures,error_summary,search_name,search_address,search_locality,search_city,analysis'
     ).neq('search_name', '').order('started_at', desc=True).limit(40).execute().data or []
     output = []
     for scan in rows:
@@ -331,10 +938,8 @@ def discover_property(payload: DiscoveryInput, request: Request, background_task
     ).eq('search_name', candidate['search_name']).eq('search_locality', candidate['search_locality']).eq(
         'search_city', candidate['search_city']
     ).in_('status', ['completed', 'partial']).order('started_at', desc=True).limit(1).execute().data or []
-    if recent:
-        started = datetime.fromisoformat(recent[0]['started_at'].replace('Z', '+00:00'))
-        if datetime.now(timezone.utc) - started < timedelta(days=SCAN_FRESH_DAYS):
-            return {'cached': True, 'scan': recent[0], 'message': 'A scan for this name and area is still fresh for this semester.'}
+    if recent and _is_fresh(recent[0]['started_at']):
+        return {'cached': True, 'scan': recent[0], 'message': 'A scan for this name and area is still fresh for this semester.'}
     running = db.table('property_scans').select('id,status,started_at').eq(
         'search_name', candidate['search_name']
     ).eq('search_locality', candidate['search_locality']).eq('search_city', candidate['search_city']).eq(
@@ -357,17 +962,11 @@ def discover_property(payload: DiscoveryInput, request: Request, background_task
 def get_discovery(scan_id: str, request: Request):
     db, _, _ = _staff_db(request)
     row = db.table('property_scans').select(
-        'id,property_id,status,started_at,completed_at,sources_found,documents_found,search_failures,error_summary,search_name,search_address,search_locality,search_city'
+        'id,property_id,status,started_at,completed_at,sources_found,documents_found,search_failures,error_summary,search_name,search_address,search_locality,search_city,analysis'
     ).eq('id', scan_id).maybe_single().execute().data
     if not row or not row.get('search_name'):
         raise HTTPException(404, 'Discovery scan not found.')
-    sources = db.table('property_sources').select(
-        'id,source_type,site_name,title,source_url,excerpt,retrieved_at,match_status'
-    ).eq('scan_id', scan_id).order('retrieved_at', desc=True).limit(40).execute().data or []
-    documents = db.table('property_documents').select(
-        'id,title,document_type,document_url,source_url,retrieved_at,match_status'
-    ).eq('scan_id', scan_id).order('retrieved_at', desc=True).limit(30).execute().data or []
-    return {**row, 'sources': sources, 'documents': documents}
+    return _load_scan_bundle(db, row)
 
 
 @router.post('/discovery/{scan_id}/promote')
@@ -395,7 +994,7 @@ def promote_discovery(scan_id: str, request: Request):
 @router.get('/scan/{scan_id}')
 def scan_status(scan_id: str, request: Request):
     db, _, _ = _staff_db(request)
-    row = db.table('property_scans').select('id,property_id,status,started_at,completed_at,sources_found,documents_found,search_failures,error_summary').eq('id', scan_id).maybe_single().execute().data
+    row = db.table('property_scans').select('id,property_id,status,started_at,completed_at,sources_found,documents_found,search_failures,error_summary,analysis').eq('id', scan_id).maybe_single().execute().data
     if not row:
         raise HTTPException(404, 'Scan not found.')
     return row
