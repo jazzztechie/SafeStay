@@ -7,6 +7,7 @@ from urllib.parse import quote, quote_plus, urlparse
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
+from pydantic import BaseModel, Field
 from supabase import Client
 
 from app.config import get_settings
@@ -19,6 +20,13 @@ SCAN_FRESH_DAYS = 180
 MAX_FETCH_URLS = 10
 GOOGLE_PLACES_SEARCH = 'https://places.googleapis.com/v1/places:searchText'
 GOOGLE_PLACES_BASE = 'https://places.googleapis.com/v1/places/'
+
+
+class DiscoveryInput(BaseModel):
+    name: str = Field(min_length=2, max_length=160)
+    locality: str = Field(min_length=2, max_length=100)
+    city: str = Field(default='Delhi', min_length=2, max_length=100)
+    address: str | None = Field(default=None, max_length=500)
 
 
 def _staff_db(request: Request) -> tuple[Client, str, str]:
@@ -95,16 +103,16 @@ async def _search(client: httpx.AsyncClient, api_key: str, query: str) -> list[d
     return data.get('results') or []
 
 
-async def _run_scan(db: Client, property_id: str, scan_id: str, property_row: dict) -> None:
+async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_row: dict) -> None:
     settings = get_settings()
     if not settings.tinyfish_api_key:
         db.table('property_scans').update({'status': 'failed', 'error_summary': 'TinyFish API key is not configured on the backend.', 'completed_at': datetime.now(timezone.utc).isoformat()}).eq('id', scan_id).execute()
         return
 
-    name = property_row['name']
-    address = property_row.get('address') or ''
-    locality = property_row.get('locality') or ''
-    city = property_row.get('city') or 'Delhi'
+    name = property_row.get('name') or property_row.get('search_name') or ''
+    address = property_row.get('address') or property_row.get('search_address') or ''
+    locality = property_row.get('locality') or property_row.get('search_locality') or ''
+    city = property_row.get('city') or property_row.get('search_city') or 'Delhi'
     identity = f'"{name}" "{address}" {locality} {city}'.strip()
     queries = [
         (f'{identity} fire safety NOC fire certificate Delhi official', 'official'),
@@ -365,9 +373,116 @@ def start_property_scan(property_id: str, request: Request, background_tasks: Ba
     running = db.table('property_scans').select('id,status,started_at').eq('property_id', property_id).eq('status', 'running').limit(1).execute().data or []
     if running:
         return {'cached': True, 'scan': running[0], 'message': 'A scan is already running for this property.'}
-    scan = db.table('property_scans').insert({'property_id': property_id, 'triggered_by': actor, 'status': 'running', 'provider': 'tinyfish'}).execute().data[0]
+    scan = db.table('property_scans').insert({
+        'property_id': property_id,
+        'triggered_by': actor,
+        'status': 'running',
+        'provider': 'tinyfish',
+        'search_name': property_row.get('name'),
+        'search_address': property_row.get('address'),
+        'search_locality': property_row.get('locality'),
+        'search_city': property_row.get('city'),
+    }).execute().data[0]
     background_tasks.add_task(_run_scan, db, property_id, scan['id'], property_row)
     return {'cached': False, 'scan': scan, 'message': 'Web scan started. Results will appear on the property source page when it finishes.'}
+
+
+@router.get('/discoveries')
+def list_discoveries(request: Request):
+    db, _, _ = _staff_db(request)
+    rows = db.table('property_scans').select(
+        'id,property_id,status,started_at,completed_at,sources_found,documents_found,search_failures,error_summary,search_name,search_address,search_locality,search_city'
+    ).neq('search_name', '').order('started_at', desc=True).limit(40).execute().data or []
+    output = []
+    for scan in rows:
+        if not scan.get('search_name'):
+            continue
+        scan_id = scan['id']
+        sources = db.table('property_sources').select(
+            'id,source_type,site_name,title,source_url,excerpt,retrieved_at,match_status'
+        ).eq('scan_id', scan_id).order('retrieved_at', desc=True).limit(40).execute().data or []
+        documents = db.table('property_documents').select(
+            'id,title,document_type,document_url,source_url,retrieved_at,match_status'
+        ).eq('scan_id', scan_id).order('retrieved_at', desc=True).limit(30).execute().data or []
+        output.append({**scan, 'sources': sources, 'documents': documents})
+    return output
+
+
+@router.post('/discover', status_code=status.HTTP_202_ACCEPTED)
+def discover_property(payload: DiscoveryInput, request: Request, background_tasks: BackgroundTasks):
+    db, actor, _ = _staff_db(request)
+    if not get_settings().tinyfish_api_key:
+        raise HTTPException(503, 'TinyFish is not configured. Put the API key in backend/.env and restart the API.')
+    candidate = {
+        'search_name': payload.name.strip(),
+        'search_address': (payload.address or '').strip(),
+        'search_locality': payload.locality.strip(),
+        'search_city': payload.city.strip(),
+    }
+    recent = db.table('property_scans').select(
+        'id,property_id,status,started_at,completed_at,sources_found,documents_found'
+    ).eq('search_name', candidate['search_name']).eq('search_locality', candidate['search_locality']).eq(
+        'search_city', candidate['search_city']
+    ).in_('status', ['completed', 'partial']).order('started_at', desc=True).limit(1).execute().data or []
+    if recent:
+        started = datetime.fromisoformat(recent[0]['started_at'].replace('Z', '+00:00'))
+        if datetime.now(timezone.utc) - started < timedelta(days=SCAN_FRESH_DAYS):
+            return {'cached': True, 'scan': recent[0], 'message': 'A scan for this name and area is still fresh for this semester.'}
+    running = db.table('property_scans').select('id,status,started_at').eq(
+        'search_name', candidate['search_name']
+    ).eq('search_locality', candidate['search_locality']).eq('search_city', candidate['search_city']).eq(
+        'status', 'running'
+    ).limit(1).execute().data or []
+    if running:
+        return {'cached': True, 'scan': running[0], 'message': 'A scan for this name and area is already running.'}
+    scan = db.table('property_scans').insert({
+        'property_id': None,
+        'triggered_by': actor,
+        'provider': 'tinyfish',
+        'status': 'running',
+        **candidate,
+    }).execute().data[0]
+    background_tasks.add_task(_run_scan, db, None, scan['id'], candidate)
+    return {'cached': False, 'scan': scan, 'message': 'Discovery scan started. No property listing is created until staff promotes the reviewed results.'}
+
+
+@router.get('/discovery/{scan_id}')
+def get_discovery(scan_id: str, request: Request):
+    db, _, _ = _staff_db(request)
+    row = db.table('property_scans').select(
+        'id,property_id,status,started_at,completed_at,sources_found,documents_found,search_failures,error_summary,search_name,search_address,search_locality,search_city'
+    ).eq('id', scan_id).maybe_single().execute().data
+    if not row or not row.get('search_name'):
+        raise HTTPException(404, 'Discovery scan not found.')
+    sources = db.table('property_sources').select(
+        'id,source_type,site_name,title,source_url,excerpt,retrieved_at,match_status'
+    ).eq('scan_id', scan_id).order('retrieved_at', desc=True).limit(40).execute().data or []
+    documents = db.table('property_documents').select(
+        'id,title,document_type,document_url,source_url,retrieved_at,match_status'
+    ).eq('scan_id', scan_id).order('retrieved_at', desc=True).limit(30).execute().data or []
+    return {**row, 'sources': sources, 'documents': documents}
+
+
+@router.post('/discovery/{scan_id}/promote')
+def promote_discovery(scan_id: str, request: Request):
+    db, actor, role = _staff_db(request)
+    try:
+        result = db.rpc('promote_discovery_scan', {'p_scan_id': scan_id}).execute().data
+    except Exception as exc:
+        raise HTTPException(409, 'Apply migration 0008 before adding scanned candidates to SafeStay.') from exc
+    property_id = result if isinstance(result, str) else (result[0] if isinstance(result, list) and result else None)
+    if not property_id:
+        raise HTTPException(409, 'This discovery scan cannot be promoted yet.')
+    audit_row = db.table('properties').select('id,name').eq('id', property_id).maybe_single().execute().data or {}
+    if role == 'admin':
+        db.table('admin_audit_logs').insert({
+            'actor_id': actor,
+            'action': 'property.promoted_from_discovery',
+            'target_type': 'property',
+            'target_id': property_id,
+            'details': {'scan_id': scan_id},
+        }).execute()
+    return {'property_id': property_id, 'name': audit_row.get('name'), 'published': False}
 
 
 @router.get('/scan/{scan_id}')

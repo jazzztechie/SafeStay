@@ -51,13 +51,6 @@ def list_properties(request: Request):
     db, _, _ = staff(request)
     return db.table('properties').select('*').order('created_at', desc=True).execute().data
 
-@router.post('/properties', status_code=201)
-def create_property(payload: PropertyInput, request: Request):
-    db, actor, role = staff(request, admin_only=True)
-    row = db.table('properties').insert({**payload.model_dump(), 'created_by': actor}).execute().data[0]
-    audit(db, actor, role, 'property.created', 'property', row['id'])
-    return row
-
 @router.patch('/properties/{property_id}')
 def update_property(property_id: str, payload: PropertyInput, request: Request):
     db, actor, role = staff(request, admin_only=True)

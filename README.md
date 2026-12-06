@@ -13,7 +13,7 @@ SafeStay helps students and families explore PGs and hostels with more context: 
 - Public community Q&A with safe public views that omit auth IDs, anonymous contributor labels and Supabase Realtime refresh for accepted private chats.
 - Accepted-only resident messaging, blocking and reporting. Database policies restrict messages to conversation members and stop delivery after a block.
 - Reddit discussion links and an optional OAuth search adapter. Automated collection stays disabled until Reddit grants permission for this app's intended use.
-- TinyFish Search/Fetch integration for staff-triggered public web scans, source links and detected PDF links. Scans are saved and throttled to one per property per 180 days; users can inspect source dates, matching status and original URLs. A TinyFish API key is required to run scans.
+- TinyFish Search/Fetch integration for staff-triggered public web scans, source links and detected PDF links. Scans are saved and throttled to one per candidate per 180 days; users can inspect source dates, matching status and original URLs. A TinyFish API key is required to run scans.
 - Property pages group saved public sources, show external PDF links in an embedded viewer, and display uploaded photos in separate owner, resident and staff sections. Owner claims require staff review; only approved owner or verified resident photos can enter the public galleries.
 - Data-backed transparency report endpoint and ReportLab PDF generation, with explicit missing-information notes and the required disclaimer.
 - Admin workspace for draft listings, property photos, verification findings, resident review and moderation. Important admin actions are audited; admins do not have a private-message inbox.
@@ -76,7 +76,7 @@ UPLOAD_MAX_MB=10
 
 The service-role key is not needed for the current user-scoped workflows. If a future server-only task needs it, keep it only in `backend/.env`; never put it in Vite variables or paste it into chat. The app needs the URL and publishable anon key; RLS is the security boundary.
 
-If you have not created a Supabase project yet: create a project in the Supabase dashboard, open **SQL Editor**, and run the contents of migration files `0001` through `0007` once each, in numeric order. Then open **Project Settings → API Keys** and copy the Project URL and publishable/anon key into the two local env files above. Applying SQL manually does not update the CLI migration history; do not later run `supabase db push` until that history is reconciled. The project database password is only for trusted CLI/database administration; SafeStay does not need it at runtime. Sign up in the app once, copy that account UUID from **Authentication → Users**, then use the trusted SQL editor to grant the first administrator role as shown below. Keep all keys out of Git and chat.
+If you have not created a Supabase project yet: create a project in the Supabase dashboard, open **SQL Editor**, and run the contents of migration files `0001` through `0008` once each, in numeric order. Then open **Project Settings → API Keys** and copy the Project URL and publishable/anon key into the two local env files above. Applying SQL manually does not update the CLI migration history; do not later run `supabase db push` until that history is reconciled. The project database password is only for trusted CLI/database administration; SafeStay does not need it at runtime. Sign up in the app once, copy that account UUID from **Authentication → Users**, then use the trusted SQL editor to grant the first administrator role as shown below. Keep all keys out of Git and chat.
 
 ## Run locally
 
@@ -146,7 +146,7 @@ Deploy `dist/` to Vercel. Run FastAPI on Render or an equivalent host with envir
 
 - Preview listings are sample content. Replace them with reviewed, permissioned property listings before launch.
 - Government verification is source-link plus document/admin review; no government API has been authorized or configured.
-- Web-source scans require migrations `0006_web_sources_and_photo_provenance.sql` and `0007_owner_claims_and_public_photo_uploads.sql`, plus a backend `TINYFISH_API_KEY`. The scanner stores search/fetch excerpts and original URLs; it does not download or archive the original PDFs.
+- Web-source scans require migrations `0006_web_sources_and_photo_provenance.sql`, `0007_owner_claims_and_public_photo_uploads.sql` and `0008_scan_first_discovery.sql`, plus a backend `TINYFISH_API_KEY`. Staff scan a candidate by name and Delhi locality first; only a completed or partial scan can be promoted into an unpublished property draft. The scanner stores source links and excerpts, and links to original PDFs without archiving them.
 - Owner supplied photos require a reviewed owner claim. Resident photos require verified resident status and staff approval before public display. Claim documents remain private.
 - Reddit API access and the vision provider are optional and remain unavailable until you provide approved credentials.
 - Frontend production build and Python syntax compilation pass. Backend provider calls, SQL/RLS, authentication callbacks, uploads, PDF viewing and moderation still need end-to-end verification against your Supabase project and provider accounts.
