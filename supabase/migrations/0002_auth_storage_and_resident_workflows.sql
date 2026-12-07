@@ -33,7 +33,7 @@ using (bucket_id='inspection-photos' and ((storage.foldername(name))[1]=auth.uid
 create policy property_photo_published_read on storage.objects for select to anon,authenticated
 using (bucket_id='property-photos' and exists(
   select 1 from public.property_photos ph join public.properties p on p.id=ph.property_id
-  where ph.storage_path=name and p.published
+  where ph.storage_path=storage.objects.name and p.published
 ));
 create policy property_photo_staff_insert on storage.objects for insert to authenticated
 with check (bucket_id='property-photos' and public.is_staff());

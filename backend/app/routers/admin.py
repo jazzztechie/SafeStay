@@ -4,7 +4,8 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 from app.db import get_user_db
 from app.models import VerificationCheckInput
-from supabase import Client
+from supabase import Client, StorageException
+from postgrest.exceptions import APIError
 
 router = APIRouter(prefix='/admin', tags=['administration'])
 
@@ -58,6 +59,34 @@ def create_property(payload: PropertyInput, request: Request):
     audit(db, actor, role, 'property.created', 'property', row['id'])
     return row
 
+@router.get('/properties/{property_id}/photos')
+def list_property_photos(property_id: str, request: Request):
+    db, _, _ = staff(request, admin_only=True)
+    property_row = db.table('properties').select('id,published').eq('id', property_id).maybe_single().execute().data
+    if not property_row:
+        raise HTTPException(404, 'Property not found.')
+    rows = db.table('property_photos').select('id,caption,storage_path,created_at').eq('property_id', property_id).order('created_at', desc=True).execute().data or []
+    photos = []
+    missing_objects = 0
+    for row in rows:
+        try:
+            signed = db.storage.from_('property-photos').create_signed_url(row['storage_path'], 3600)
+        except StorageException as exc:
+            status = getattr(exc, 'status', 'Storage')
+            code = getattr(exc, 'code', 'sign_error')
+            detail = getattr(exc, 'message', str(exc))
+            if str(status) == '404' or str(code).lower() in ('not_found', 'object_not_found'):
+                missing_objects += 1
+                continue
+            raise HTTPException(502, f'Could not create a display link for listing photo ({status} {code}): {str(detail)[:220]}') from exc
+        url = signed.get('signedURL') or signed.get('signedUrl')
+        if url:
+            photos.append({'id': row['id'], 'caption': row.get('caption') or '', 'image': url})
+        else:
+            missing_objects += 1
+    warning = f'{missing_objects} saved photo record(s) point to files missing from Supabase Storage. Re-add those photos in Admin → Properties → Add photo.' if missing_objects else None
+    return {'property_id': property_id, 'published': property_row['published'], 'photos': photos, 'warning': warning}
+
 @router.patch('/properties/{property_id}')
 def update_property(property_id: str, payload: PropertyInput, request: Request):
     db, actor, role = staff(request, admin_only=True)
@@ -76,15 +105,50 @@ async def upload_property_photo(property_id: str, request: Request, file: Upload
     content = await file.read(15 * 1024 * 1024 + 1)
     if len(content) > 15 * 1024 * 1024:
         raise HTTPException(413, 'Photo is larger than 15 MB.')
-    property_row = db.table('properties').select('id').eq('id',property_id).maybe_single().execute().data
+    property_row = db.table('properties').select('id,published').eq('id',property_id).maybe_single().execute().data
     if not property_row:
         raise HTTPException(404, 'Property not found')
-    path=f'{property_id}/{uuid4()}-{(file.filename or "property-photo").replace("/","_").replace("\\","_")}'
+    extension={'image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[file.content_type]
+    path=f'{property_id}/{uuid4()}.{extension}'
     try:
-        db.storage.from_('property-photos').upload(path,content,file_options={'content-type':file.content_type,'upsert':'false'})
-        row=db.table('property_photos').insert({'property_id':property_id,'storage_path':path,'caption':caption[:200] or None,'uploaded_by':actor}).execute().data[0]
+        uploaded=db.storage.from_('property-photos').upload(path,content,file_options={'content-type':file.content_type,'upsert':'false'})
+        # Persist the Storage SDK's canonical path so later signed-URL calls
+        # address the exact key accepted by the upload endpoint.
+        storage_path=uploaded.path
+    except StorageException as exc:
+        status=getattr(exc,'status','Storage')
+        code=getattr(exc,'code','upload_error')
+        detail=getattr(exc,'message',str(exc))
+        raise HTTPException(502, f'Supabase Storage could not upload the photo ({status} {code}): {str(detail)[:240]}') from exc
+    except APIError as exc:
+        detail=f"{exc.code or 'storage_error'}: {exc.message}"
+        raise HTTPException(502, f'Supabase rejected the property photo upload: {detail[:240]}') from exc
     except Exception as exc:
-        raise HTTPException(502, 'Could not store the property photo.') from exc
+        raise HTTPException(502, f'Property photo upload failed before it could be recorded ({type(exc).__name__}).') from exc
+    try:
+        result=db.table('property_photos').insert({'property_id':property_id,'storage_path':storage_path,'caption':caption[:200] or None,'uploaded_by':actor}).select('id,property_id,storage_path,caption,uploaded_by,created_at').single().execute()
+        row=result.data
+        if not row:
+            raise RuntimeError('Supabase returned no saved photo record.')
+    except Exception as exc:
+        try:
+            db.storage.from_('property-photos').remove([storage_path])
+        except Exception:
+            pass
+        if isinstance(exc, APIError):
+            detail=f"{exc.code or 'database_error'}: {exc.message}"
+            raise HTTPException(502, f'The photo uploaded, but Supabase could not save its listing record: {detail[:260]}') from exc
+        raise HTTPException(502, f'The photo uploaded, but its listing record could not be saved ({type(exc).__name__}); the uploaded file was cleaned up.') from exc
+    if property_row.get('published'):
+        try:
+            signed = db.storage.from_('property-photos').create_signed_url(storage_path, 60)
+            if not (signed.get('signedURL') or signed.get('signedUrl')):
+                raise HTTPException(502, 'Supabase accepted the upload but did not return a readable photo link. The photo was not confirmed as ready.')
+        except StorageException as exc:
+            status = getattr(exc, 'status', 'Storage')
+            code = getattr(exc, 'code', 'sign_error')
+            detail = getattr(exc, 'message', str(exc))
+            raise HTTPException(502, f'Supabase accepted the upload but could not verify the stored photo ({status} {code}): {str(detail)[:220]}. Please retry the upload.') from exc
     audit(db,actor,role,'property.photo_added','property',property_id,{'photo_id':row['id']})
     return row
 

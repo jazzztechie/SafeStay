@@ -1,4 +1,5 @@
-export type Property = { id: string; name: string; city: string; locality: string; college: string; rent: number; type: string; sharing: string; image: string; amenities: string[]; note: string }
+export type PropertyPhoto = { id: string; caption: string; image: string; error?: string }
+export type Property = { id: string; name: string; city: string; locality: string; college: string; rent: number; type: string; sharing: string; image: string; photos?: PropertyPhoto[]; amenities: string[]; note: string }
 export const properties: Property[] = [
   { id: 'p-001', name: 'The Olive House', city: 'Bengaluru', locality: 'Koramangala', college: 'Christ University', rent: 12500, type: 'Girls PG', sharing: 'Double', image: 'https://images.unsplash.com/photo-1600210492486-724fe5c67fb0?auto=format&fit=crop&w=1000&q=85', amenities: ['Meals', 'Wi-Fi', 'Laundry', 'AC'], note: 'Bright shared rooms near 5th Block cafés.' },
   { id: 'p-002', name: 'Indiranagar Nest', city: 'Bengaluru', locality: 'Indiranagar', college: 'CMR University', rent: 14800, type: 'Co-living', sharing: 'Single', image: 'https://images.unsplash.com/photo-1600607687939-ce8a6c25118c?auto=format&fit=crop&w=1000&q=85', amenities: ['Wi-Fi', 'Laundry', 'AC'], note: 'Furnished rooms and common study lounge.' },
