@@ -20,17 +20,17 @@ DEPOSIT_PATTERN = re.compile(r'(?:security\s*deposit|caution\s*money|deposit)[^.
 SAFETY_RULES: list[tuple[str, tuple[str, ...], str]] = [
     (
         'Fire safety & NOC',
-        ('fire safety', 'fire noc', 'fire certificate', 'fire no objection', 'dfs.delhi', 'firefighting', 'fire extinguisher', 'fire exit'),
+        ('fire safety', 'fire noc', 'fire certificate', 'fire no objection', 'dfs.delhi', 'delhi fire service', 'firefighting', 'fire extinguisher', 'fire exit', 'fire safety committee', 'f6/dfs'),
         'Confirm an active Delhi Fire Service NOC if applicable and inspect fire exits/extinguishers in person.',
     ),
     (
         'Building plan & occupancy',
-        ('building plan', 'sanctioned plan', 'occupancy certificate', 'completion certificate', 'dda.gov.in', 'building approval'),
+        ('building plan', 'sanctioned building plan', 'sanctioned plan', 'occupancy certificate', 'completion certificate', 'dda.gov.in', 'building approval', 'dda / mcd', 'built-up area'),
         'Ask to inspect building plan/occupancy records; missing online PDFs do not prove non-compliance.',
     ),
     (
         'Municipal licence & property tax',
-        ('mcdonline', 'mcd.gov.in', 'trade license', 'trade licence', 'lodging', 'boarding establishment', 'property tax', 'gstin', 'mandatory disclosure', 'affiliation'),
+        ('mcdonline', 'mcd.gov.in', 'trade license', 'trade licence', 'lodging', 'boarding establishment', 'property tax', 'gstin', 'mandatory disclosure', 'affiliation', 'aicte', 'ggsipu', 'naac'),
         'Verify municipal trade/lodging registration or institutional accreditation and tax receipts with the operator.',
     ),
     (
@@ -40,7 +40,7 @@ SAFETY_RULES: list[tuple[str, tuple[str, ...], str]] = [
     ),
     (
         'Food hygiene & sanitation',
-        ('fssai', 'food safety', 'hygiene', 'sanitation', 'cleanliness', 'disinfection', 'mess', 'kitchen', 'water quality'),
+        ('fssai', 'food safety', 'hygiene', 'sanitation', 'cleanliness', 'disinfection', 'mess', 'kitchen', 'water quality', 'ro water', 'canteen'),
         'Check kitchen cleanliness, FSSAI registration (if meals are provided), and RO drinking water maintenance on visit.',
     ),
 ]
@@ -104,37 +104,46 @@ def is_useful_photo_url(url: str) -> bool:
 
 def _photo_priority_score(src_type: str, img_url: str) -> tuple[int, int]:
     lower = img_url.lower()
-    positive = any(k in lower for k in ('campusimage', 'mediadata/images', 'hostel', 'gallery', 'building', 'dorm', 'room', 'campus', 'pg', 'justdial', 'magicbricks', 'housing'))
-    type_rank = {'property_site': 0, 'official': 1, 'review_platform': 2, 'other': 3}.get(src_type or 'other', 4)
+    positive = any(k in lower for k in ('hostel', 'campus', 'building', 'dorm', 'room', 'gallery', 'infra'))
+    type_rank = {'official': 0, 'property_site': 1}.get(src_type or 'other', 3)
     return (0 if positive else 1, type_rank)
 
 
 def extract_hostel_images(sources: list[dict]) -> list[dict]:
-    """Collect verified non-Reddit hostel/campus/room photos from property, official, and review pages."""
+    """Collect verified hostel/campus photos strictly from official institutional/property sites."""
+    blocked_photo_domains = (
+        'collegedunia.', 'shiksha.', 'zollege.', 'collegebatch.', 'careers360.',
+        'getmyuni.', 'collegepravesh.', 'justdial.', 'reddit.com', 'redd.it', 'imgur.com',
+        'amity', 'nitgoa',
+    )
     candidates: list[tuple[tuple[int, int], dict]] = []
     seen_paths: set[str] = set()
     for src in sources:
-        if src.get('source_type') == 'reddit':
+        src_type = src.get('source_type') or 'other'
+        if src_type not in ('official', 'property_site'):
             continue
         meta = src.get('metadata') or {}
         urls = meta.get('image_urls') or src.get('image_urls') or []
         for img_url in urls:
             if not is_useful_photo_url(img_url):
                 continue
+            img_lower = img_url.lower()
+            if any(b in img_lower for b in blocked_photo_domains):
+                continue
             parsed = urlparse(img_url)
             dedup_key = f'{parsed.netloc}{parsed.path}'
             if dedup_key in seen_paths:
                 continue
             seen_paths.add(dedup_key)
-            score = _photo_priority_score(src.get('source_type') or 'other', img_url)
+            score = _photo_priority_score(src_type, img_url)
             candidates.append((
                 score,
                 {
                     'url': img_url,
                     'source_url': src.get('source_url') or '',
-                    'source_type': src.get('source_type') or 'other',
+                    'source_type': src_type,
                     'site_name': src.get('site_name') or '',
-                    'caption': (src.get('title') or 'Hostel photo')[:140],
+                    'caption': (src.get('title') or 'Official site photo')[:140],
                 },
             ))
     candidates.sort(key=lambda pair: pair[0])
@@ -200,8 +209,8 @@ def analyze_scan_results(
                 'excerpt': _clean_snippet(s.get('excerpt', ''), 180),
             }
             for s in sources
-            if s.get('source_type') == 'official' or any(
-                n in f"{s.get('title', '')} {s.get('excerpt', '')} {s.get('source_url', '')}".lower()
+            if any(
+                n in f"{s.get('title', '')} {s.get('excerpt', '')} {s.get('full_text', '')} {s.get('source_url', '')}".lower()
                 for n in needles
             )
         ]
@@ -372,10 +381,10 @@ def analyze_scan_results(
 
     official_hits = sum(1 for c in safety_checks if c['status'] == 'records_or_leads_found')
     overview_summary = (
-        f"TinyFish scanned {len(sources)} public web source(s) and extracted {len(documents)} PDF document link(s) "
+        f"Reviewed {len(sources)} public web source(s) and extracted {len(documents)} official/public document link(s) "
         f"for {property_name} ({locality or 'Delhi'}, {city}). "
-        f"{official_hits} of {len(safety_checks)} safety/record categories returned public leads or PDFs; "
-        f"{len(review_items)} review source(s) and {len(reddit_items)} relevant Reddit thread(s) were found."
+        f"{official_hits} of {len(safety_checks)} safety and record categories surfaced public leads or disclosures; "
+        f"{len(review_items)} review source(s) and {len(reddit_items)} relevant Reddit discussion(s) were matched."
     )
 
     return {
@@ -475,11 +484,11 @@ async def synthesize_with_gemini(
         '    "rules_and_curfew": ["Boys curfew 9:50 PM", "Girls curfew 7:00 PM", ...]\n'
         '  },\n'
         '  "safety_checks": [\n'
-        '    {"category": "Fire safety & NOC", "status": "records_or_leads_found or not_found_online", "note": "2-3 sentences stating exact findings from PDFs/pages AND whether a standalone DFS Fire NOC PDF was missing online."},\n'
-        '    {"category": "Building plan & occupancy", "status": "records_or_leads_found or not_found_online", "note": "exact findings + missing MCD sanction/occupancy PDF note."},\n'
-        '    {"category": "Municipal licence & property tax", "status": "records_or_leads_found or not_found_online", "note": "exact accreditation/affiliation/licence findings + gaps."},\n'
+        '    {"category": "Fire safety & NOC", "status": "records_or_leads_found or not_found_online", "note": "If Mandatory Disclosures, AQARs, DFS pages, or official notices mention Fire Safety committees, fire extinguishers, fire audits, or Fire NOC, mark records_or_leads_found and summarize exact official facts + note if standalone Fire NOC certificate must still be verified on-site."},\n'
+        '    {"category": "Building plan & occupancy", "status": "records_or_leads_found or not_found_online", "note": "If official Mandatory Disclosures or institutional PDFs mention sanctioned building plan (DDA/MCD), built-up area, or building approval, mark records_or_leads_found and state the exact official record found + any standalone hostel occupancy certificate gap."},\n'
+        '    {"category": "Municipal licence & property tax", "status": "records_or_leads_found or not_found_online", "note": "exact institutional accreditation/affiliation/disclosure or municipal licence findings + any gaps."},\n'
         '    {"category": "Court cases & enforcement notices", "status": "records_or_leads_found or not_found_online", "note": "explain any court cases found (and whether unrelated to hostel safety) or confirm none found."},\n'
-        '    {"category": "Food hygiene & sanitation", "status": "records_or_leads_found or not_found_online", "note": "exact hygiene/disinfection/medical findings + missing FSSAI licence note."}\n'
+        '    {"category": "Food hygiene & sanitation", "status": "records_or_leads_found or not_found_online", "note": "exact mess hygiene, RO water, disinfection, or medical findings + FSSAI certificate verification guidance."}\n'
         '  ],\n'
         '  "reviews_summary": {\n'
         '    "consensus_summary": "2-3 sentences summarizing online review scores and student feedback.",\n'
@@ -551,10 +560,12 @@ async def synthesize_with_gemini(
             if not isinstance(item, dict) or not item.get('category'):
                 continue
             cat = str(item['category'])
-            base_item = base_by_cat.get(cat, {'documents': [], 'sources': []})
+            base_item = base_by_cat.get(cat, {'documents': [], 'sources': [], 'status': 'not_found_online'})
             status_val = item.get('status')
             if status_val not in ('records_or_leads_found', 'not_found_online'):
                 status_val = base_item.get('status', 'not_found_online')
+            elif status_val == 'not_found_online' and base_item.get('status') == 'records_or_leads_found' and (base_item.get('documents') or base_item.get('sources')):
+                status_val = 'records_or_leads_found'
             updated_checks.append({
                 'category': cat,
                 'status': status_val,

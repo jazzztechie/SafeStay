@@ -372,7 +372,7 @@ export function ScanSummaryCard({ scan, defaultTab }: { scan: PublicScan; defaul
   const { saved, toggle } = useSavedScanState(scan.id)
   const pg = scan.analysis?.pg_details
   const redditCount = scan.analysis?.reddit_summary?.items?.length ?? scan.analysis?.reddit_summary?.thread_count ?? 0
-  const images = (scan.analysis?.hostel_images || []).filter(isNonRedditPhoto)
+  const images = (scan.analysis?.hostel_images || []).filter(isOfficialHostelPhoto)
   const heroPhoto = images[0]?.url || ''
   const baseTarget = scan.property_id ? `/property/${scan.property_id}` : `/scan/${scan.id}`
   const target = !scan.property_id && defaultTab ? `${baseTarget}?tab=${encodeURIComponent(defaultTab)}` : baseTarget
@@ -797,7 +797,7 @@ function HostelBuildingLoader({
     { id: 'analyzing', label: 'Organizing fees, quotes & safety clues', done: stage === 'complete' || (scan ? scan.status !== 'running' : false) },
   ]
   const redditCount = scan?.analysis?.reddit_summary?.items?.length || 0
-  const photoCount = (scan?.analysis?.hostel_images || []).filter(isNonRedditPhoto).length
+  const photoCount = (scan?.analysis?.hostel_images || []).filter(isOfficialHostelPhoto).length
   const currentSentence = filteredSentences[sentenceIdx % filteredSentences.length] || HOSTEL_LOOP_SENTENCES[0]
 
   return (
@@ -937,20 +937,29 @@ function HostelBuildingLoader({
   )
 }
 
-function isNonRedditPhoto(img: HostelImage): boolean {
-  if (img.source_type === 'reddit') return false
-  const u = (img.url || '').toLowerCase()
-  return !u.includes('reddit.com') && !u.includes('redd.it') && !u.includes('redditmedia.com') && !u.includes('imgur.com')
+const BLOCKED_PHOTO_SUBSTRINGS = [
+  'reddit.com', 'redd.it', 'redditmedia.com', 'imgur.com',
+  'collegedunia.', 'shiksha.', 'zollege.', 'collegebatch.', 'careers360.',
+  'getmyuni.', 'collegepravesh.', 'sarvgyan.', 'jagranjosh.', 'vidyavision.',
+  'universitykart.', 'admissionindia.', 'justdial.', 'sulekha.', 'magicbricks.',
+  '99acres.', 'housing.com', 'nobroker.', 'amity', 'nitgoa',
+]
+
+export function isOfficialHostelPhoto(img: HostelImage): boolean {
+  const srcType = (img.source_type || '').toLowerCase()
+  if (srcType !== 'official' && srcType !== 'property_site') return false
+  const blob = `${img.url || ''} ${img.source_url || ''} ${img.site_name || ''}`.toLowerCase()
+  return !BLOCKED_PHOTO_SUBSTRINGS.some((token) => blob.includes(token))
 }
 
 export function HostelGallery({ images }: { images?: HostelImage[] }) {
-  const cleanImages = (images || []).filter(isNonRedditPhoto)
+  const cleanImages = (images || []).filter(isOfficialHostelPhoto)
   if (cleanImages.length === 0) {
     return (
       <div className="empty-state compact">
         <Image size={22} />
-        <h3>No verified hostel or campus photos extracted yet</h3>
-        <p>Only clean non-Reddit images from official college sites and listing portals appear here.</p>
+        <h3>No official website photos extracted yet</h3>
+        <p>Only verified photos from the hostel or college&apos;s official website appear here (owner and resident photos show on the stay listing).</p>
       </div>
     )
   }
@@ -964,10 +973,10 @@ export function HostelGallery({ images }: { images?: HostelImage[] }) {
           style={{ '--sibling-index': idx + 1 } as CSSProperties}
         >
           <a href={img.url} target="_blank" rel="noreferrer">
-            <img src={img.url} alt={img.caption || 'Hostel photo'} loading="lazy" />
+            <img src={img.url} alt={img.caption || 'Official hostel or campus photo'} loading="lazy" />
           </a>
           <figcaption>
-            <span className="photo-origin-pill">{img.site_name || 'Verified web photo'}</span>
+            <span className="photo-origin-pill">{img.site_name || 'Official website'}</span>
             <a className="text-link" href={img.source_url || img.url} target="_blank" rel="noreferrer">
               Source <ArrowUpRight size={12} />
             </a>
@@ -999,7 +1008,7 @@ export function AnalysisBreakdown({
   const pg = analysis.pg_details
   const checks = analysis.safety_checks || []
   const gaps = analysis.data_gaps || []
-  const images = (analysis.hostel_images || []).filter(isNonRedditPhoto)
+  const images = (analysis.hostel_images || []).filter(isOfficialHostelPhoto)
   const studentQuotes = analysis.reddit_summary?.student_quotes || []
 
   return (
@@ -1344,7 +1353,7 @@ export function ReviewsTabContent({
   )
 }
 
-const SCAN_TABS = ['Overview', 'Records', 'Reviews', 'Photos', 'Reddit', 'Sources'] as const
+const SCAN_TABS = ['Overview', 'Records', 'Reviews', 'Photos', 'Community', 'Reddit', 'Sources'] as const
 export type ScanTab = (typeof SCAN_TABS)[number]
 
 function normalizeRequestedTab(raw: string | null): ScanTab {
@@ -1353,6 +1362,7 @@ function normalizeRequestedTab(raw: string | null): ScanTab {
   if (clean === 'records' || clean === 'paperwork' || clean === 'official pdfs') return 'Records'
   if (clean === 'reviews') return 'Reviews'
   if (clean === 'photos') return 'Photos'
+  if (clean === 'community' || clean === 'ask') return 'Community'
   if (clean === 'reddit') return 'Reddit'
   if (clean === 'sources' || clean === 'all sources') return 'Sources'
   return 'Overview'
@@ -1360,8 +1370,10 @@ function normalizeRequestedTab(raw: string | null): ScanTab {
 
 export function ScanReportPage({
   Shell,
+  CommunityPanel,
 }: {
   Shell: ({ children }: { children: React.ReactNode }) => React.ReactElement
+  CommunityPanel?: ({ property }: { property: Property }) => React.ReactElement
 }) {
   const { scanId = '' } = useParams()
   const location = useLocation()
@@ -1466,12 +1478,27 @@ export function ScanReportPage({
   const nonRedditSources = sources.filter((s) => s.source_type !== 'reddit')
   const filteredAllSources =
     sourceFilter === 'all' ? nonRedditSources : nonRedditSources.filter((s) => s.source_type === sourceFilter)
-  const images = (scan.analysis?.hostel_images || []).filter(isNonRedditPhoto)
+  const images = (scan.analysis?.hostel_images || []).filter(isOfficialHostelPhoto)
   const studentQuotes = scan.analysis?.reddit_summary?.student_quotes || []
   const pg = scan.analysis?.pg_details
   const checks = scan.analysis?.safety_checks || []
   const displayName = scan.analysis?.official_identity?.official_name || scan.search_name
   const redditQuery = encodeURIComponent(`"${scan.search_name}" hostel OR PG`)
+  const linkedProperty: Property | null = scan.property_id
+    ? {
+        id: scan.property_id,
+        name: displayName,
+        city: scan.search_city || 'Delhi',
+        locality: scan.search_locality || 'Delhi',
+        college: '',
+        rent: pg?.rent_values?.[0] || 0,
+        type: pg?.accommodation_type || 'Hostel',
+        sharing: (pg?.room_sharing || [])[0] || 'Double',
+        image: images[0]?.url || '',
+        note: scan.analysis?.overview_summary || '',
+        amenities: pg?.amenities || [],
+      }
+    : null
 
   return (
     <Shell>
@@ -1666,13 +1693,32 @@ export function ScanReportPage({
             <div className="tab-panel">
               <div className="clean-tab-header">
                 <div>
-                  <span className="eyebrow">Campus &amp; hostel images</span>
+                  <span className="eyebrow">Official website images</span>
                   <h2>Hostel photos ({images.length})</h2>
                 </div>
-                <small>Photos gathered from college portals and property pages (unrelated social posts excluded).</small>
+                <small>Only verified photos from the hostel or college&apos;s official website are shown here (owner and resident photos appear on the property page).</small>
               </div>
               <HostelGallery images={images} />
             </div>
+          )}
+
+          {tab === 'Community' && (
+            linkedProperty && CommunityPanel ? (
+              <CommunityPanel property={linkedProperty} />
+            ) : (
+              <div className="tab-panel">
+                <span className="eyebrow">Neighbourhood group chat</span>
+                <h2>Ask the people who know.</h2>
+                <div className="empty-state compact">
+                  <MessageCircle size={24} />
+                  <h3>Community Q&amp;A is ready once details finish loading</h3>
+                  <p>As soon as this stay is saved in the catalogue, students can ask questions and residents can answer directly here.</p>
+                  <Link className="text-link" to="/community">
+                    Browse all community Q&amp;A <ArrowRight size={14} />
+                  </Link>
+                </div>
+              </div>
+            )
           )}
 
           {tab === 'Reviews' && (
