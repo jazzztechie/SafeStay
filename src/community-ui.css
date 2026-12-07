@@ -616,136 +616,164 @@
   white-space: nowrap;
 }
 
-/* Interactive animated LiveScanTheater */
-.live-scan-theater {
-  margin: 20px 0 24px;
-  padding: 20px 22px;
-  border-radius: 14px;
-  background: linear-gradient(155deg, #fbf9ff 0%, #f3ecff 55%, #fff7f2 100%);
-  border: 1px solid #d9c8f4;
+/* Theme-inspired SafeStay hostel building loader (cream, plum, lavender, coral & lime palette) */
+.hostel-loader-card {
+  margin: 22px 0 28px;
+  padding: 24px;
+  border-radius: 18px;
+  border: 2px solid #29213b;
+  background: #ded3fb;
+  box-shadow: 6px 6px 0 #29213b;
   display: grid;
-  gap: 16px;
+  gap: 18px;
 }
-.theater-top-actions {
+.hostel-loader-head {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-}
-.hostel-skyline-stage {
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.86);
-  border: 1px solid #e7dcf8;
-  padding: 16px;
-  display: grid;
-  gap: 14px;
-}
-.skyline-grid {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 10px;
-}
-.skyline-building {
-  appearance: none;
-  border: 1px solid #e5daf7;
-  background: #ffffff;
-  border-radius: 12px;
-  padding: 12px 10px;
-  text-align: left;
-  cursor: pointer;
-  display: grid;
-  gap: 6px;
-  transition: transform 0.22s ease-out, border-color 0.22s ease-out, box-shadow 0.22s ease-out;
-}
-.skyline-building:hover {
-  transform: translateY(-2px);
-  border-color: #9b6fd6;
-}
-.skyline-building.is-active {
-  border-color: #6b3ea8;
-  box-shadow: 0 8px 20px -12px rgba(107, 62, 168, 0.45);
-  background: #faf6ff;
-}
-.skyline-building strong {
-  font-size: 12.5px;
-  color: #1f1733;
-}
-.skyline-building small {
-  font-size: 11px;
-  color: #64587b;
-}
-.building-silhouette {
-  display: flex;
   align-items: center;
   justify-content: space-between;
-  color: #6b3ea8;
+  gap: 12px;
 }
-.building-windows {
+.hostel-loader-head strong {
+  display: block;
+  font: 700 19px/1.2 'Space Grotesk', sans-serif;
+  color: #29213b;
+}
+.hostel-loader-head small {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  color: #514563;
+}
+.hostel-scene-wrap {
+  position: relative;
+  border: 2px solid #29213b;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #fffaf2 0%, #f5effb 76%, #d8f0b2 76%, #d8f0b2 100%);
+  padding: 22px 18px 16px;
   display: grid;
-  grid-template-columns: repeat(2, 6px);
-  gap: 3px;
+  gap: 16px;
+  overflow: hidden;
 }
-.building-windows span {
-  width: 6px;
-  height: 6px;
-  border-radius: 2px;
-  background: #dfd2f5;
+.hostel-svg-stage {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  min-height: 175px;
+  position: relative;
 }
-.skyline-building.is-active .building-windows span {
-  background: #8756c7;
+.hostel-building-svg {
+  width: min(360px, 100%);
+  height: auto;
+  overflow: visible;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .skyline-building {
-    animation: building-appear-cycle 6.4s ease-in-out infinite;
-    animation-delay: var(--b-delay, 0s);
+  .hostel-cloud-left {
+    animation: cloud-drift-left 7s ease-in-out infinite alternate;
   }
-  .theater-rotating-text {
-    animation: sentence-slide-in 0.42s ease-out both;
+  .hostel-cloud-right {
+    animation: cloud-drift-right 8s ease-in-out infinite alternate;
+  }
+  .hostel-wing-left {
+    animation: wing-pop 5.5s ease-in-out infinite;
+  }
+  .hostel-wing-right {
+    animation: wing-pop 5.5s ease-in-out 1.4s infinite;
+  }
+  .hostel-win {
+    animation: window-glow 3.6s ease-in-out infinite;
+  }
+  .hostel-win-d1 { animation-delay: 0.2s; }
+  .hostel-win-d2 { animation-delay: 0.9s; }
+  .hostel-win-d3 { animation-delay: 1.6s; }
+  .hostel-win-d4 { animation-delay: 2.3s; }
+  .hostel-flag {
+    transform-origin: 180px 26px;
+    animation: flag-wave 2.4s ease-in-out infinite;
+  }
+  .hostel-loop-text {
+    animation: sentence-slide-in 0.45s ease-out both;
   }
 }
-@keyframes building-appear-cycle {
-  0%, 100% {
-    opacity: 0.72;
-    transform: translateY(3px) scale(0.985);
-  }
-  45%, 65% {
-    opacity: 1;
-    transform: translateY(-3px) scale(1);
-  }
+@keyframes cloud-drift-left {
+  from { transform: translateX(-8px); opacity: 0.78; }
+  to { transform: translateX(10px); opacity: 1; }
 }
-.live-scan-theater.motion-paused .skyline-building,
-.live-scan-theater.motion-paused .radar-beacon,
-.live-scan-theater.motion-paused .theater-rotating-text {
+@keyframes cloud-drift-right {
+  from { transform: translateX(8px); opacity: 0.75; }
+  to { transform: translateX(-10px); opacity: 1; }
+}
+@keyframes wing-pop {
+  0%, 100% { transform: translateY(4px); opacity: 0.72; }
+  45%, 70% { transform: translateY(0); opacity: 1; }
+}
+@keyframes window-glow {
+  0%, 100% { fill: #e9dff7; }
+  45%, 65% { fill: #ffdc83; }
+}
+@keyframes flag-wave {
+  0%, 100% { transform: rotate(-4deg); }
+  50% { transform: rotate(5deg); }
+}
+.hostel-loader-card.motion-paused .hostel-cloud-left,
+.hostel-loader-card.motion-paused .hostel-cloud-right,
+.hostel-loader-card.motion-paused .hostel-wing-left,
+.hostel-loader-card.motion-paused .hostel-wing-right,
+.hostel-loader-card.motion-paused .hostel-win,
+.hostel-loader-card.motion-paused .hostel-flag,
+.hostel-loader-card.motion-paused .hostel-loop-text {
   animation: none !important;
-  opacity: 1;
   transform: none;
+  opacity: 1;
 }
-.theater-sentence-banner {
+.hostel-loop-banner {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: 10px;
-  background: #1f1733;
-  color: #ffffff;
+  border-radius: 11px;
+  border: 1.5px solid #29213b;
+  background: #29213b;
+  color: #fffaf2;
+  box-shadow: 3px 3px 0 #ff8a68;
 }
-.theater-topic-badge {
+.hostel-loop-pill {
   display: inline-flex;
   align-items: center;
-  padding: 3px 9px;
+  padding: 4px 10px;
   border-radius: 999px;
-  background: #7b4bb9;
-  color: #ffffff;
+  background: #d4f099;
+  color: #29213b;
   font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
+  font-weight: 800;
 }
-.theater-rotating-text {
+.hostel-loop-text {
   margin: 0;
   font-size: 13.5px;
   line-height: 1.45;
-  color: #f6f2ff;
+  color: #fffaf2;
+  flex: 1;
+}
+.hostel-loop-step {
+  font-size: 11px;
+  color: #d3b9fa;
+  font-weight: 700;
+}
+.scan-card-thumb {
+  height: 145px;
+}
+.scan-card-content-facts {
+  margin-top: 8px;
+}
+.detail-save-btn {
+  position: static;
+  margin-top: 8px;
+}
+@media (max-width: 780px) {
+  .hostel-loader-card {
+    padding: 16px;
+  }
 }
 .theater-topic-pills {
   display: flex;

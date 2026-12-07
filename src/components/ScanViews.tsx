@@ -9,6 +9,7 @@ import {
   Check,
   ChevronRight,
   CircleHelp,
+  ClipboardCheck,
   Compass,
   FileSearch,
   FileText,
@@ -371,6 +372,8 @@ export function ScanSummaryCard({ scan, defaultTab }: { scan: PublicScan; defaul
   const { saved, toggle } = useSavedScanState(scan.id)
   const pg = scan.analysis?.pg_details
   const redditCount = scan.analysis?.reddit_summary?.items?.length ?? scan.analysis?.reddit_summary?.thread_count ?? 0
+  const images = (scan.analysis?.hostel_images || []).filter(isNonRedditPhoto)
+  const heroPhoto = images[0]?.url || ''
   const baseTarget = scan.property_id ? `/property/${scan.property_id}` : `/scan/${scan.id}`
   const target = !scan.property_id && defaultTab ? `${baseTarget}?tab=${encodeURIComponent(defaultTab)}` : baseTarget
   const typeLine = [pg?.accommodation_type || 'PG / Hostel', (pg?.room_sharing || []).join(', ')].filter(Boolean).join(' · ')
@@ -384,58 +387,69 @@ export function ScanSummaryCard({ scan, defaultTab }: { scan: PublicScan; defaul
   ].join(' · ')
 
   return (
-    <article className="scan-summary-card">
-      <div className="scan-summary-top">
-        <div>
-          <span className="scan-chip">
-            <Radar size={13} /> Cached scan · {new Date(scan.started_at).toLocaleDateString()}
-          </span>
-          <h3>
-            <Link to={target}>{scan.analysis?.official_identity?.official_name || scan.search_name}</Link>
-          </h3>
-          <p className="location">
-            {scan.search_locality || 'Delhi'}
-            {scan.search_city ? `, ${scan.search_city}` : ''}
-          </p>
-        </div>
+    <article className="property-card">
+      <div className="property-image-wrap scan-card-thumb">
+        <Link to={target}>
+          {heroPhoto ? (
+            <img className="property-image" src={heroPhoto} alt={`${scan.search_name} campus or hostel`} loading="lazy" />
+          ) : (
+            <div className="property-placeholder">
+              <Building2 size={28} />
+              <span>View hostel details</span>
+            </div>
+          )}
+        </Link>
         <button
           type="button"
-          className={`save-button static-save ${saved ? 'is-saved' : ''}`}
-          aria-label={saved ? 'Remove saved scan' : 'Save scan to dashboard'}
+          className={`save-button ${saved ? 'is-saved' : ''}`}
+          aria-label={saved ? 'Remove saved stay' : 'Save stay to dashboard'}
           onClick={() => void toggle()}
         >
-          <Heart size={16} fill={saved ? 'currentColor' : 'none'} />
+          <Heart size={17} fill={saved ? 'currentColor' : 'none'} />
         </button>
+        <span className="image-tag">{pg?.accommodation_type || 'Hostel / PG'}</span>
       </div>
 
-      <dl className="scan-card-facts">
-        <div>
-          <dt>Rooms</dt>
-          <dd>{typeLine}</dd>
+      <div className="property-content">
+        <div className="property-title-row">
+          <Link to={target}>
+            <h3>{scan.analysis?.official_identity?.official_name || scan.search_name}</h3>
+          </Link>
         </div>
-        <div>
-          <dt>Rent &amp; fees</dt>
-          <dd>{rentLine}</dd>
-        </div>
-        <div>
-          <dt>AC &amp; food</dt>
-          <dd>{foodCoolingLine}</dd>
-        </div>
-        <div>
-          <dt>Verified web trail</dt>
-          <dd>
-            {scan.documents_found} PDFs · {redditCount} Reddit threads · {scan.sources_found} sources
-          </dd>
-        </div>
-      </dl>
+        <p className="location">
+          {scan.search_locality || 'Delhi'}
+          {scan.search_city ? `, ${scan.search_city}` : ''}
+        </p>
 
-      <div className="card-bottom">
-        <span className="evidence-label">
-          <span className="dot dot-green" /> 180-day cache
-        </span>
-        <Link className="button button-dark button-small" to={target}>
-          View Full Details <ArrowRight size={14} />
-        </Link>
+        <dl className="scan-card-facts scan-card-content-facts">
+          <div>
+            <dt>Rooms</dt>
+            <dd>{typeLine}</dd>
+          </div>
+          <div>
+            <dt>Rent &amp; fees</dt>
+            <dd>{rentLine}</dd>
+          </div>
+          <div>
+            <dt>AC &amp; food</dt>
+            <dd>{foodCoolingLine}</dd>
+          </div>
+          <div>
+            <dt>Public clues</dt>
+            <dd>
+              {scan.documents_found} PDFs · {redditCount} Reddit · {scan.sources_found} sources
+            </dd>
+          </div>
+        </dl>
+
+        <div className="card-bottom">
+          <span className="evidence-label">
+            <span className="dot dot-amber" /> Clues ready
+          </span>
+          <Link className="text-link" to={target}>
+            View Full Details <ArrowRight size={14} />
+          </Link>
+        </div>
       </div>
     </article>
   )
@@ -523,7 +537,7 @@ export function ScanSearchPanel({
       return
     }
     setBusy(true)
-    setStatusMessage(`Searching PGs near ${targetLocality}, ${targetCity} via TinyFish…`)
+    setStatusMessage(`Searching stays near ${targetLocality}, ${targetCity}…`)
     try {
       const res = await fetch(`${apiBase}/api/sources/nearby`, {
         method: 'POST',
@@ -537,7 +551,7 @@ export function ScanSearchPanel({
       const count = (body.candidates || []).length
       setStatusMessage(
         count
-          ? `Found ${count} nearby PG/hostel lead(s) in ${targetLocality}. Pick one to run or open its live scan.`
+          ? `Found ${count} nearby PG/hostel lead(s) in ${targetLocality}. Pick one to inspect its full details.`
           : `No nearby web leads returned for ${targetLocality}. Try typing the PG name directly.`,
       )
     } catch (err) {
@@ -550,11 +564,11 @@ export function ScanSearchPanel({
   async function launchFullScan(targetName: string, targetLocality: string, targetCity: string) {
     const cleanName = targetName.trim()
     if (cleanName.length < 2) {
-      setStatusMessage('Enter the PG or hostel name (at least 2 characters) to run a full scan.')
+      setStatusMessage('Enter the PG or hostel name (at least 2 characters) to look up details.')
       return
     }
     setBusy(true)
-    setStatusMessage(`Opening live scan & analysis for "${cleanName}"…`)
+    setStatusMessage(`Opening full research report for "${cleanName}"…`)
     try {
       const res = await fetch(`${apiBase}/api/sources/public-scan`, {
         method: 'POST',
@@ -566,11 +580,11 @@ export function ScanSearchPanel({
         }),
       })
       const body = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(body.detail || 'Could not start TinyFish scan.')
+      if (!res.ok) throw new Error(body.detail || 'Could not look up that stay right now.')
       const scanId = body.scan?.id
-      if (!scanId) throw new Error('Scan identifier missing.')
+      if (!scanId) throw new Error('Stay identifier missing.')
       onScanStarted?.()
-      const destTab = mode === 'paperwork' ? '?tab=' + encodeURIComponent('Official PDFs') : mode === 'reddit' ? '?tab=Reddit' : ''
+      const destTab = mode === 'paperwork' ? '?tab=Paperwork' : mode === 'reddit' ? '?tab=Reddit' : ''
       navigate(`/scan/${scanId}${destTab}`)
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : 'Scan could not start.')
@@ -592,22 +606,22 @@ export function ScanSearchPanel({
     mode === 'paperwork'
       ? 'Check official paperwork & safety PDFs'
       : mode === 'reddit'
-        ? 'Check Reddit threads & web sources'
-        : 'Scan any PG/hostel or search nearby stays'
+        ? 'Check Reddit threads & student buzz'
+        : 'Look up any PG or hostel'
   const modeSub =
     mode === 'paperwork'
-      ? 'Type any PG, hostel, or college hostel name to check Fire NOC, MCD approvals, disclosures, court checks, and official PDFs.'
+      ? 'Type any PG, hostel, or college hostel name to check fire safety notices, municipal records, disclosures, and official PDFs.'
       : mode === 'reddit'
-        ? 'Type any college, hostel, or PG name to pull filtered Reddit discussions, student fee quotes, and verified web sources.'
-        : 'Enter a hostel/PG name to stream official records, fees, food details, reviews, Reddit student quotes, and hostel photos—or detect your location for nearby Delhi PGs.'
+        ? 'Type any college, hostel, or PG name to pull filtered Reddit discussions, student fee quotes, and verified public links.'
+        : 'Enter a hostel or PG name to gather fees, mess reviews, official paperwork, student Reddit quotes, and photos—or check nearby areas.'
   const submitLabel =
-    mode === 'paperwork' ? 'Check paperwork' : mode === 'reddit' ? 'Check Reddit & sources' : 'Scan & analyze PG'
+    mode === 'paperwork' ? 'Check paperwork' : mode === 'reddit' ? 'Check Reddit & sources' : 'Check hostel details'
 
   return (
     <section className="tinyfish-search-box" aria-labelledby={formTitleId}>
       <div className="tinyfish-search-header">
         <div>
-          <span className="eyebrow">Delhi-first · TinyFish + Gemini live scan · 180-day cache</span>
+          <span className="eyebrow">Hostel &amp; PG research · Fees, rules &amp; student buzz</span>
           <h2 id={formTitleId}>{modeHeading}</h2>
           <p>{modeSub}</p>
         </div>
@@ -624,7 +638,7 @@ export function ScanSearchPanel({
       <search>
         <form className="tinyfish-form" onSubmit={handleSubmit} aria-labelledby={formTitleId}>
           <div className="tinyfish-field">
-            <label htmlFor={nameId}>PG or hostel name (for full scan)</label>
+            <label htmlFor={nameId}>PG or hostel name</label>
             <input
               id={nameId}
               name="pg_name"
@@ -637,14 +651,14 @@ export function ScanSearchPanel({
           </div>
 
           <div className="tinyfish-field">
-            <label htmlFor={localityId}>Delhi locality / college area</label>
+            <label htmlFor={localityId}>Locality or college area</label>
             <input
               id={localityId}
               name="locality"
               type="text"
               value={locality}
               onChange={(e) => setLocality(e.target.value)}
-              placeholder="e.g. Janakpuri, North Campus, Laxmi Nagar"
+              placeholder="e.g. Kashmere Gate, Janakpuri, North Campus"
               enterKeyHint="next"
             />
           </div>
@@ -656,7 +670,7 @@ export function ScanSearchPanel({
 
           <div className="tinyfish-actions">
             <button className="button button-dark" type="submit" disabled={busy}>
-              <Radar size={15} /> {busy ? 'Launching live scan…' : submitLabel}
+              <Compass size={15} /> {busy ? 'Gathering details…' : submitLabel}
             </button>
             <button
               type="button"
@@ -678,7 +692,7 @@ export function ScanSearchPanel({
 
       {cachedAreaScans.length > 0 && (
         <div className="nearby-results-block">
-          <h3>Already cached in {locality} (instant load)</h3>
+          <h3>Already researched in {locality}</h3>
           <div className="property-grid">
             {cachedAreaScans.map((s) => (
               <ScanSummaryCard key={s.id} scan={s} />
@@ -689,7 +703,7 @@ export function ScanSearchPanel({
 
       {nearby.length > 0 && (
         <div className="nearby-results-block">
-          <h3>Nearby Delhi PG &amp; hostel leads in {locality}</h3>
+          <h3>Nearby stays in {locality}</h3>
           <div className="nearby-grid stagger-list">
             {nearby.map((c, idx) => (
               <article className="nearby-card stagger-item" key={c.source_url} style={{ '--sibling-index': idx + 1 } as CSSProperties}>
@@ -699,7 +713,7 @@ export function ScanSearchPanel({
                 <div className="nearby-card-actions">
                   {c.cached_scan_id ? (
                     <Link className="button button-dark button-small" to={`/scan/${c.cached_scan_id}`}>
-                      Open cached analysis ({c.cached_sources}) <ArrowRight size={14} />
+                      Open saved report ({c.cached_sources}) <ArrowRight size={14} />
                     </Link>
                   ) : (
                     <button
@@ -708,7 +722,7 @@ export function ScanSearchPanel({
                       disabled={busy}
                       onClick={() => void launchFullScan(c.name, c.locality, c.city)}
                     >
-                      Run full scan <ArrowRight size={14} />
+                      Check details <ArrowRight size={14} />
                     </button>
                   )}
                   <a className="text-link" href={c.source_url} target="_blank" rel="noreferrer">
@@ -724,53 +738,45 @@ export function ScanSearchPanel({
   )
 }
 
-const SCAN_THEATER_SENTENCES: { topic: string; text: string }[] = [
-  { topic: 'Official PDFs', text: 'Searching college portals and Delhi agencies for official hostel brochures and safety PDFs…' },
-  { topic: 'Fee Hunt', text: 'Checking official fee schedules for annual room rent, caution deposit, and mess charges…' },
-  { topic: 'Fee Hunt', text: 'Cross-checking Reddit student discussions in case semester fees aren’t listed on the brochure…' },
-  { topic: 'Comparing Stays', text: 'Comparing single, double, and triple room options along with AC and cooler policies…' },
-  { topic: 'Reddit Quotes', text: 'Reading full Reddit comment threads to pull real student quotes about daily hostel life…' },
-  { topic: 'Campus Filter', text: 'Filtering out similarly named hostels at other colleges so your report stays 100% accurate…' },
-  { topic: 'Building & Safety', text: 'Checking leads for Delhi Fire Service NOC, sanctioned building plans, and occupancy records…' },
-  { topic: 'Food & Mess', text: 'Scanning mess reviews and dining rules to compare promised meals against student feedback…' },
-  { topic: 'Rules & Curfew', text: 'Extracting gate timings, night roll-call rules, biometric security, and warden policies…' },
-  { topic: 'Reviews Check', text: 'Comparing student review ratings across Shiksha, Collegedunia, and Justdial…' },
-  { topic: 'Real Photos', text: 'Collecting verified campus and building photos from non-Reddit property and college pages…' },
-  { topic: 'Final Report', text: 'Organizing verified fees, quoted Reddit takeaways, PDFs, and data gaps into one report…' },
+const HOSTEL_LOOP_SENTENCES: { topic: string; text: string }[] = [
+  { topic: 'Paperwork', text: 'Checking official college circulars and hostel brochures for fee schedules…' },
+  { topic: 'Safety Clues', text: 'Looking up public fire clearances, building approvals, and safety notices…' },
+  { topic: 'Fee Check', text: 'Checking annual room rent, caution deposit, and semester mess charges…' },
+  { topic: 'Student Buzz', text: 'Checking Reddit discussions for student-reported fees and daily living tips…' },
+  { topic: 'Room Options', text: 'Comparing single, double, and sharing room layouts with AC and cooler rules…' },
+  { topic: 'Campus Filter', text: 'Filtering out similarly named hostels at other colleges so your notes stay accurate…' },
+  { topic: 'Mess & Food', text: 'Reading mess feedback to compare promised menus against real student takes…' },
+  { topic: 'Curfew & Rules', text: 'Extracting gate timings, night attendance policies, and hostel security rules…' },
+  { topic: 'Student Quotes', text: 'Pulling real quotes from campus threads on room quality and wardens…' },
+  { topic: 'Reviews Check', text: 'Comparing public ratings and reviews across trusted education portals…' },
+  { topic: 'Photos', text: 'Gathering verified building and campus photos from public college pages…' },
+  { topic: 'Summary', text: 'Bringing fees, paperwork clues, food reality, and quotes together cleanly…' },
 ]
 
-const SCAN_TOPICS = ['All', 'Official PDFs', 'Fee Hunt', 'Reddit Quotes', 'Building & Safety', 'Real Photos'] as const
+const SCAN_TOPICS = ['All', 'Paperwork', 'Fee Check', 'Student Quotes', 'Mess & Food', 'Photos'] as const
 
-const THEATER_BUILDINGS = [
-  { label: 'Official PDFs', sub: 'Brochure & Fire NOC', delay: '0s' },
-  { label: 'Hostel Block', sub: 'Rooms & AC check', delay: '0.7s' },
-  { label: 'Mess & Hygiene', sub: 'Food & fees check', delay: '1.4s' },
-  { label: 'Reddit Threads', sub: 'Student fee quotes', delay: '2.1s' },
-  { label: 'Campus Gallery', sub: 'Non-Reddit photos', delay: '2.8s' },
-]
-
-function LiveScanTheater({
+function HostelBuildingLoader({
+  title,
   scan,
-  elapsedSec,
+  elapsedSec = 0,
   paused,
   onTogglePause,
 }: {
-  scan: PublicScan
-  elapsedSec: number
+  title: string
+  scan?: PublicScan | null
+  elapsedSec?: number
   paused: boolean
   onTogglePause: () => void
 }) {
-  const stage = scan.analysis?.stage || 'searching'
+  const stage = scan?.analysis?.stage || 'searching'
   const [sentenceIdx, setSentenceIdx] = useState(0)
   const [activeTopic, setActiveTopic] = useState<string>('All')
-  const [activeBuilding, setActiveBuilding] = useState<number>(0)
 
   const filteredSentences = useMemo(() => {
-    if (activeTopic === 'All') return SCAN_THEATER_SENTENCES
-    const matches = SCAN_THEATER_SENTENCES.filter((s) =>
-      s.topic.toLowerCase().includes(activeTopic.split(' ')[0].toLowerCase()),
-    )
-    return matches.length ? matches : SCAN_THEATER_SENTENCES
+    if (activeTopic === 'All') return HOSTEL_LOOP_SENTENCES
+    const key = activeTopic.split(' ')[0].toLowerCase()
+    const matches = HOSTEL_LOOP_SENTENCES.filter((s) => s.topic.toLowerCase().includes(key))
+    return matches.length ? matches : HOSTEL_LOOP_SENTENCES
   }, [activeTopic])
 
   useEffect(() => {
@@ -781,42 +787,37 @@ function LiveScanTheater({
     if (paused) return
     const timer = window.setInterval(() => {
       setSentenceIdx((prev) => (prev + 1) % filteredSentences.length)
-      setActiveBuilding((prev) => (prev + 1) % THEATER_BUILDINGS.length)
     }, 4500)
     return () => window.clearInterval(timer)
   }, [paused, filteredSentences.length])
 
   const steps = [
-    { id: 'searching', label: 'Searching official PDFs, fees & Reddit', done: scan.sources_found > 0 || stage !== 'searching' },
-    { id: 'fetching', label: 'Reading full pages, PDFs & student comments', done: stage === 'analyzing' || stage === 'complete' },
-    { id: 'analyzing', label: 'Structuring analysis & quotes with Gemini', done: stage === 'complete' || scan.status !== 'running' },
+    { id: 'searching', label: 'Checking official circulars & portals', done: (scan?.sources_found || 0) > 0 || stage !== 'searching' },
+    { id: 'fetching', label: 'Reading full pages, fee notices & student threads', done: stage === 'analyzing' || stage === 'complete' },
+    { id: 'analyzing', label: 'Organizing fees, quotes & safety clues', done: stage === 'complete' || (scan ? scan.status !== 'running' : false) },
   ]
-  const redditCount = scan.analysis?.reddit_summary?.items?.length || 0
-  const photoCount = (scan.analysis?.hostel_images || []).filter(isNonRedditPhoto).length
-  const currentSentence = filteredSentences[sentenceIdx % filteredSentences.length] || SCAN_THEATER_SENTENCES[0]
+  const redditCount = scan?.analysis?.reddit_summary?.items?.length || 0
+  const photoCount = (scan?.analysis?.hostel_images || []).filter(isNonRedditPhoto).length
+  const currentSentence = filteredSentences[sentenceIdx % filteredSentences.length] || HOSTEL_LOOP_SENTENCES[0]
 
   return (
-    <section className={`live-scan-theater ${paused ? 'motion-paused' : ''}`} aria-live="polite">
-      <div className="live-scan-top">
-        <div className="live-scan-radar">
-          <span className="radar-beacon" aria-hidden="true">
-            <Radar size={20} />
-          </span>
-          <div>
-            <strong>Scanning {scan.search_name} · {elapsedSec}s elapsed</strong>
-            <small>TinyFish checks official sites first, then reads Reddit discussions for student-reported fees and quotes.</small>
-          </div>
+    <section className={`hostel-loader-card ${paused ? 'motion-paused' : ''}`} aria-live="polite">
+      <div className="hostel-loader-head">
+        <div>
+          <span className="eyebrow">SafeStay stay check</span>
+          <strong>
+            Looking up {title}
+            {elapsedSec > 0 ? ` · ${elapsedSec}s` : ''}
+          </strong>
+          <small>Gathering verified fees, public records, food notes, and honest student discussions.</small>
         </div>
         <div className="theater-top-actions">
           <button
             type="button"
             className="button button-outline button-small"
-            onClick={() => {
-              setSentenceIdx((prev) => (prev + 1) % filteredSentences.length)
-              setActiveBuilding((prev) => (prev + 1) % THEATER_BUILDINGS.length)
-            }}
+            onClick={() => setSentenceIdx((prev) => (prev + 1) % filteredSentences.length)}
           >
-            Next step <ChevronRight size={14} />
+            Next clue <ChevronRight size={14} />
           </button>
           <button type="button" className="button button-outline button-small" onClick={onTogglePause}>
             {paused ? <Play size={14} /> : <Pause size={14} />} {paused ? 'Resume' : 'Pause animation'}
@@ -824,54 +825,79 @@ function LiveScanTheater({
         </div>
       </div>
 
-      <div className="hostel-skyline-stage" aria-label="Interactive hostel scanning visualizer">
-        <div className="skyline-grid">
-          {THEATER_BUILDINGS.map((b, idx) => {
-            const isHighlighted = idx === activeBuilding
-            return (
-              <button
-                key={b.label}
-                type="button"
-                className={`skyline-building ${isHighlighted ? 'is-active' : ''}`}
-                style={{ '--b-delay': b.delay, '--sibling-index': idx + 1 } as CSSProperties}
-                onClick={() => {
-                  setActiveBuilding(idx)
-                  setActiveTopic(
-                    idx === 0
-                      ? 'Official PDFs'
-                      : idx === 2
-                        ? 'Fee Hunt'
-                        : idx === 3
-                          ? 'Reddit Quotes'
-                          : idx === 4
-                            ? 'Real Photos'
-                            : 'Building & Safety',
-                  )
-                }}
-              >
-                <div className="building-silhouette" aria-hidden="true">
-                  <Building2 size={22} />
-                  <div className="building-windows">
-                    <span />
-                    <span />
-                    <span />
-                    <span />
-                  </div>
-                </div>
-                <strong>{b.label}</strong>
-                <small>{b.sub}</small>
-              </button>
-            )
-          })}
+      <div className="hostel-scene-wrap">
+        <div className="hostel-svg-stage" aria-hidden="true">
+          <svg className="hostel-building-svg" viewBox="0 0 360 190" fill="none" xmlns="http://www.w3.org/2000/svg">
+            {/* Soft clouds matching SafeStay cream/lavender palette */}
+            <g className="hostel-cloud-left">
+              <rect x="20" y="28" width="54" height="18" rx="9" fill="#ffffff" stroke="#29213b" strokeWidth="2" />
+              <circle cx="38" cy="28" r="10" fill="#ffffff" stroke="#29213b" strokeWidth="2" />
+            </g>
+            <g className="hostel-cloud-right">
+              <rect x="278" y="34" width="60" height="18" rx="9" fill="#ffffff" stroke="#29213b" strokeWidth="2" />
+              <circle cx="304" cy="34" r="11" fill="#ffffff" stroke="#29213b" strokeWidth="2" />
+            </g>
+
+            {/* Left hostel wing */}
+            <g className="hostel-wing-left">
+              <rect x="46" y="76" width="58" height="92" rx="6" fill="#f5effb" stroke="#29213b" strokeWidth="2.5" />
+              <rect x="57" y="90" width="14" height="16" rx="3" className="hostel-win hostel-win-d1" stroke="#29213b" strokeWidth="2" />
+              <rect x="79" y="90" width="14" height="16" rx="3" className="hostel-win hostel-win-d2" stroke="#29213b" strokeWidth="2" />
+              <rect x="57" y="118" width="14" height="16" rx="3" className="hostel-win hostel-win-d3" stroke="#29213b" strokeWidth="2" />
+              <rect x="79" y="118" width="14" height="16" rx="3" className="hostel-win hostel-win-d4" stroke="#29213b" strokeWidth="2" />
+            </g>
+
+            {/* Right hostel wing */}
+            <g className="hostel-wing-right">
+              <rect x="256" y="76" width="58" height="92" rx="6" fill="#f5effb" stroke="#29213b" strokeWidth="2.5" />
+              <rect x="267" y="90" width="14" height="16" rx="3" className="hostel-win hostel-win-d2" stroke="#29213b" strokeWidth="2" />
+              <rect x="289" y="90" width="14" height="16" rx="3" className="hostel-win hostel-win-d3" stroke="#29213b" strokeWidth="2" />
+              <rect x="267" y="118" width="14" height="16" rx="3" className="hostel-win hostel-win-d4" stroke="#29213b" strokeWidth="2" />
+              <rect x="289" y="118" width="14" height="16" rx="3" className="hostel-win hostel-win-d1" stroke="#29213b" strokeWidth="2" />
+            </g>
+
+            {/* Central main SafeStay hostel block */}
+            <rect x="104" y="44" width="152" height="124" rx="8" fill="#fffefa" stroke="#29213b" strokeWidth="3" />
+            {/* Rooftop pennant */}
+            <line x1="180" y1="44" x2="180" y2="18" stroke="#29213b" strokeWidth="2.5" strokeLinecap="round" />
+            <g className="hostel-flag">
+              <polygon points="180,18 208,25 180,32" fill="#ff684c" stroke="#29213b" strokeWidth="2" />
+            </g>
+            {/* Hostel sign */}
+            <rect x="134" y="53" width="92" height="19" rx="9" fill="#d4f099" stroke="#29213b" strokeWidth="2" />
+            <text x="180" y="66" textAnchor="middle" fill="#29213b" fontSize="9.5" fontWeight="800" fontFamily="Space Grotesk, sans-serif">
+              SAFESTAY HOSTEL
+            </text>
+
+            {/* Glowing room windows across 2 floors */}
+            <rect x="122" y="83" width="22" height="22" rx="4" className="hostel-win hostel-win-d1" stroke="#29213b" strokeWidth="2" />
+            <rect x="156" y="83" width="22" height="22" rx="4" className="hostel-win hostel-win-d2" stroke="#29213b" strokeWidth="2" />
+            <rect x="190" y="83" width="22" height="22" rx="4" className="hostel-win hostel-win-d3" stroke="#29213b" strokeWidth="2" />
+            <rect x="224" y="83" width="22" height="22" rx="4" className="hostel-win hostel-win-d4" stroke="#29213b" strokeWidth="2" />
+
+            <rect x="122" y="114" width="22" height="22" rx="4" className="hostel-win hostel-win-d4" stroke="#29213b" strokeWidth="2" />
+            <rect x="224" y="114" width="22" height="22" rx="4" className="hostel-win hostel-win-d1" stroke="#29213b" strokeWidth="2" />
+
+            {/* Coral awning & main entrance */}
+            <path d="M150 132 H210 L214 142 H146 Z" fill="#ff684c" stroke="#29213b" strokeWidth="2" />
+            <rect x="163" y="142" width="34" height="26" rx="3" fill="#b08be9" stroke="#29213b" strokeWidth="2.5" />
+            <line x1="180" y1="142" x2="180" y2="168" stroke="#29213b" strokeWidth="2" />
+
+            {/* Ground line */}
+            <line x1="16" y1="168" x2="344" y2="168" stroke="#29213b" strokeWidth="3" strokeLinecap="round" />
+          </svg>
         </div>
 
-        <div className="theater-sentence-banner" key={currentSentence.text}>
-          <span className="theater-topic-badge">{currentSentence.topic}</span>
-          <p className="theater-rotating-text">{currentSentence.text}</p>
+        <div className="hostel-loop-banner" key={currentSentence.text}>
+          <span className="hostel-loop-pill">{currentSentence.topic}</span>
+          <p className="hostel-loop-text">{currentSentence.text}</p>
+          <span className="hostel-loop-step">
+            {(sentenceIdx % filteredSentences.length) + 1} / {filteredSentences.length}
+          </span>
         </div>
       </div>
 
-      <div className="theater-topic-pills" role="group" aria-label="Filter what to inspect while scanning">
+      <div className="theater-topic-pills" role="group" aria-label="Filter topics to follow while loading">
         {SCAN_TOPICS.map((topic) => (
           <button
             key={topic}
@@ -899,12 +925,14 @@ function LiveScanTheater({
         })}
       </ol>
 
-      <div className="live-counters">
-        <span><strong>{scan.sources_found}</strong> sources queued</span>
-        <span><strong>{scan.documents_found}</strong> PDFs spotted</span>
-        <span><strong>{redditCount}</strong> Reddit threads</span>
-        <span><strong>{photoCount}</strong> real photos</span>
-      </div>
+      {scan && (
+        <div className="live-counters">
+          <span><strong>{scan.sources_found}</strong> sources checked</span>
+          <span><strong>{scan.documents_found}</strong> PDFs found</span>
+          <span><strong>{redditCount}</strong> Reddit threads</span>
+          <span><strong>{photoCount}</strong> photos</span>
+        </div>
+      )}
     </section>
   )
 }
@@ -961,8 +989,8 @@ export function AnalysisBreakdown({
     return (
       <div className="empty-state compact">
         <FileSearch size={24} />
-        <h3>No structured analysis saved yet</h3>
-        <p>Run a TinyFish scan to generate structured PG details, official record checks, and data gaps.</p>
+        <h3>Details are still loading</h3>
+        <p>Check back in a moment for the structured fee breakdown, facility notes, and public records.</p>
       </div>
     )
   }
@@ -1233,8 +1261,7 @@ export function ReviewsTabContent({
       <span className="eyebrow">Public ratings &amp; review sites</span>
       <h2>Online reviews</h2>
       <p>
-        Synthesized from public student review portals via TinyFish &amp; Gemini. Google reviews open directly on Google
-        Maps.
+        Summarized from public student review portals. Google reviews open directly on Google Maps.
       </p>
 
       <div className="source-toolbar">
@@ -1317,8 +1344,19 @@ export function ReviewsTabContent({
   )
 }
 
-const SCAN_TABS = ['Analysis', 'Official PDFs', 'Photos', 'Reviews', 'Reddit', 'All Sources'] as const
+const SCAN_TABS = ['Overview', 'Records', 'Reviews', 'Photos', 'Reddit', 'Sources'] as const
 export type ScanTab = (typeof SCAN_TABS)[number]
+
+function normalizeRequestedTab(raw: string | null): ScanTab {
+  if (!raw) return 'Overview'
+  const clean = raw.trim().toLowerCase()
+  if (clean === 'records' || clean === 'paperwork' || clean === 'official pdfs') return 'Records'
+  if (clean === 'reviews') return 'Reviews'
+  if (clean === 'photos') return 'Photos'
+  if (clean === 'reddit') return 'Reddit'
+  if (clean === 'sources' || clean === 'all sources') return 'Sources'
+  return 'Overview'
+}
 
 export function ScanReportPage({
   Shell,
@@ -1327,11 +1365,11 @@ export function ScanReportPage({
 }) {
   const { scanId = '' } = useParams()
   const location = useLocation()
-  const requestedTab = new URLSearchParams(location.search).get('tab') as ScanTab | null
+  const rawTabParam = new URLSearchParams(location.search).get('tab')
   const [scan, setScan] = useState<PublicScan | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [tab, setTab] = useState<ScanTab>(requestedTab && SCAN_TABS.includes(requestedTab) ? requestedTab : 'Analysis')
+  const [tab, setTab] = useState<ScanTab>(() => normalizeRequestedTab(rawTabParam))
   const [paused, setPaused] = useState(false)
   const [elapsedSec, setElapsedSec] = useState(0)
   const [sourceFilter, setSourceFilter] = useState<string>('all')
@@ -1340,8 +1378,8 @@ export function ScanReportPage({
   const { saved, toggle } = useSavedScanState(scanId)
 
   useEffect(() => {
-    if (requestedTab && SCAN_TABS.includes(requestedTab)) setTab(requestedTab)
-  }, [requestedTab])
+    if (rawTabParam) setTab(normalizeRequestedTab(rawTabParam))
+  }, [rawTabParam])
 
   useEffect(() => {
     if (!scanId) return
@@ -1353,7 +1391,7 @@ export function ScanReportPage({
       try {
         const res = await fetch(`${apiBase}/api/sources/public-scan/${encodeURIComponent(scanId)}`)
         const body = await res.json().catch(() => ({}))
-        if (!res.ok) throw new Error(body.detail || 'Could not load scan results.')
+        if (!res.ok) throw new Error(body.detail || 'Could not load stay details right now.')
         if (!active) return
         setScan(body)
         setLoading(false)
@@ -1362,7 +1400,7 @@ export function ScanReportPage({
         }
       } catch (err) {
         if (!active) return
-        setError(err instanceof Error ? err.message : 'Scan unavailable.')
+        setError(err instanceof Error ? err.message : 'Stay details unavailable.')
         setLoading(false)
       }
     }
@@ -1395,10 +1433,11 @@ export function ScanReportPage({
     return (
       <Shell>
         <div className="container page-container">
-          <div className="empty-state">
-            <Sparkles />
-            <h3>Connecting to TinyFish live scan…</h3>
-          </div>
+          <HostelBuildingLoader
+            title="this stay"
+            paused={paused}
+            onTogglePause={() => setPaused((p) => !p)}
+          />
         </div>
       </Shell>
     )
@@ -1410,10 +1449,10 @@ export function ScanReportPage({
         <div className="container page-container">
           <div className="empty-state">
             <CircleHelp />
-            <h2>Scan unavailable</h2>
-            <p>{error || 'We could not find that scan.'}</p>
+            <h2>Stay details unavailable</h2>
+            <p>{error || 'We could not find that hostel or PG record.'}</p>
             <Link className="text-link" to="/explore">
-              Back to search <ArrowRight size={14} />
+              Back to stays <ArrowRight size={14} />
             </Link>
           </div>
         </div>
@@ -1430,6 +1469,7 @@ export function ScanReportPage({
   const images = (scan.analysis?.hostel_images || []).filter(isNonRedditPhoto)
   const studentQuotes = scan.analysis?.reddit_summary?.student_quotes || []
   const pg = scan.analysis?.pg_details
+  const checks = scan.analysis?.safety_checks || []
   const displayName = scan.analysis?.official_identity?.official_name || scan.search_name
   const redditQuery = encodeURIComponent(`"${scan.search_name}" hostel OR PG`)
 
@@ -1437,40 +1477,51 @@ export function ScanReportPage({
     <Shell>
       <div className="container page-container detail-page">
         <Link to="/explore" className="back-link">
-          <ArrowLeft size={15} /> Back to search &amp; discovery
+          <ArrowLeft size={15} /> All stays
         </Link>
 
         <div className="detail-heading">
           <div>
             <div className="eyebrow">
               {scan.search_locality ? `${scan.search_locality} · ` : ''}
-              {scan.search_city} · TinyFish + Gemini ({scan.status})
+              {scan.search_city}
             </div>
             <h1>{displayName}</h1>
             <p>
               {pg?.accommodation_type || 'PG / Hostel'} <span>·</span>{' '}
-              {pg?.ac_availability || 'Analyzing room details'} <span>·</span> {scan.sources_found} source(s) &amp;{' '}
+              {pg?.ac_availability || 'Checking room details'} <span>·</span> {scan.sources_found} public source(s) &amp;{' '}
               {scan.documents_found} PDF link(s)
             </p>
           </div>
           <div className="scan-header-actions">
             <div className="detail-price">
-              <strong>{pg?.rent_display && pg.rent_display !== 'Not published in fetched pages' ? pg.rent_display : 'Checking rent…'}</strong>
-              <span>{pg?.rent_values?.length ? 'extracted fees' : 'confirm with operator'}</span>
+              <strong>
+                {pg?.rent_display && pg.rent_display !== 'Not published in fetched pages'
+                  ? pg.rent_display
+                  : 'Ask for fees'}
+              </strong>
+              <span>{pg?.rent_values?.length ? 'reported fees' : 'confirm on visit'}</span>
             </div>
             <div className="scan-button-row">
               <button type="button" className="button button-outline button-small" onClick={() => setPaused((p) => !p)}>
-                {paused ? <Play size={14} /> : <Pause size={14} />} {paused ? 'Resume reveal' : 'Show all / Pause'}
+                {paused ? <Play size={14} /> : <Pause size={14} />} {paused ? 'Resume' : 'Show all'}
               </button>
               <button type="button" className="button button-outline button-small" onClick={() => void toggle()}>
-                <Heart size={15} fill={saved ? 'currentColor' : 'none'} /> {saved ? 'Saved' : 'Save scan'}
+                <Heart size={15} fill={saved ? 'currentColor' : 'none'} /> {saved ? 'Saved' : 'Save stay'}
               </button>
             </div>
           </div>
         </div>
 
+        {images.length > 0 && (
+          <div className="detail-image">
+            <img src={images[0].url} alt={`${displayName} building or campus`} />
+          </div>
+        )}
+
         {scan.status === 'running' && (
-          <LiveScanTheater
+          <HostelBuildingLoader
+            title={displayName}
             scan={scan}
             elapsedSec={elapsedSec}
             paused={paused}
@@ -1478,7 +1529,7 @@ export function ScanReportPage({
           />
         )}
 
-        <div className="detail-tabs scan-tablist" role="tablist" aria-label="Scan report sections">
+        <div className="detail-tabs" role="tablist" aria-label="Hostel details sections">
           {SCAN_TABS.map((t, idx) => {
             const active = tab === t
             return (
@@ -1497,7 +1548,7 @@ export function ScanReportPage({
                 onKeyDown={(e) => onTabKeyDown(e, idx)}
               >
                 {t}
-                {t === 'Official PDFs' && documents.length > 0 ? ` (${documents.length})` : ''}
+                {t === 'Records' && documents.length > 0 ? ` (${documents.length})` : ''}
                 {t === 'Photos' && images.length > 0 ? ` (${images.length})` : ''}
                 {t === 'Reddit' && redditSources.length > 0 ? ` (${redditSources.length})` : ''}
               </button>
@@ -1506,16 +1557,53 @@ export function ScanReportPage({
         </div>
 
         <div role="tabpanel" aria-labelledby={`scan-tab-${SCAN_TABS.indexOf(tab)}`}>
-          {tab === 'Analysis' && <AnalysisBreakdown analysis={scan.analysis} paused={paused} />}
+          {tab === 'Overview' && (
+            <div className="detail-columns">
+              <div>
+                <AnalysisBreakdown analysis={scan.analysis} paused={paused} />
+              </div>
+              <aside className="evidence-card">
+                <div className="evidence-icon">
+                  <ClipboardCheck size={20} />
+                </div>
+                <h3>The context check</h3>
+                <p>Available findings, paperwork clues, and student voices are organized across the tabs.</p>
+                <ul>
+                  {(checks.length > 0
+                    ? checks
+                    : [
+                        { category: 'Fire safety & NOC', status: 'not_found_online' as const },
+                        { category: 'Building plan & occupancy', status: 'not_found_online' as const },
+                        { category: 'Municipal licence', status: 'not_found_online' as const },
+                        { category: 'Court records', status: 'not_found_online' as const },
+                        { category: 'Food hygiene', status: 'not_found_online' as const },
+                      ]
+                  ).map((c) => (
+                    <li key={c.category}>
+                      <span className={`dot ${c.status === 'records_or_leads_found' ? 'dot-green' : 'dot-amber'}`} />
+                      {c.category}{' '}
+                      <b>{c.status === 'records_or_leads_found' ? 'Leads found' : 'Needs check'}</b>
+                    </li>
+                  ))}
+                </ul>
+                <button type="button" className="button button-dark full-button" onClick={() => setTab('Records')}>
+                  Check available records <ArrowRight size={15} />
+                </button>
+              </aside>
+            </div>
+          )}
 
-          {tab === 'Official PDFs' && (
+          {tab === 'Records' && (
             <div className="tab-panel">
               <div className="clean-tab-header">
                 <div>
-                  <span className="eyebrow">Public records &amp; PDFs</span>
-                  <h2>Official documents ({documents.length})</h2>
+                  <span className="eyebrow">Every finding needs a source</span>
+                  <h2>Paper trail &amp; official PDFs ({documents.length})</h2>
                 </div>
-                <small>Verified links extracted by TinyFish. Open any PDF in a new tab or toggle a quick inline check.</small>
+                <small>
+                  Public documents and disclosures found online. Always confirm dates and validity directly with the
+                  issuing authority or operator.
+                </small>
               </div>
               {documents.length > 0 ? (
                 <div className="source-document-grid stagger-list">
@@ -1523,15 +1611,20 @@ export function ScanReportPage({
                     const showPreview = previewDocId === doc.id
                     return (
                       <article
-                        className="source-document clean-doc-card stagger-item"
+                        className="record-card clean-doc-card stagger-item"
                         key={doc.id}
                         style={{ '--sibling-index': idx + 1 } as CSSProperties}
                       >
-                        <div className="doc-card-top">
-                          <span className="source-kind">{doc.document_type}</span>
-                          <small>{new Date(doc.retrieved_at).toLocaleDateString()}</small>
+                        <div className="record-card-top">
+                          <strong>{doc.document_type}</strong>
+                          <span className="record-status status-record_found">
+                            <i className="dot" /> Public PDF
+                          </span>
                         </div>
-                        <h4 className="doc-title-clamp">{doc.title}</h4>
+                        <p className="doc-title-clamp">{doc.title}</p>
+                        <div className="record-meta">
+                          <span>Found {new Date(doc.retrieved_at).toLocaleDateString()}</span>
+                        </div>
                         <div className="doc-card-actions">
                           <a className="button button-dark button-small" href={doc.document_url} target="_blank" rel="noreferrer">
                             Open PDF <ArrowUpRight size={13} />
@@ -1563,7 +1656,7 @@ export function ScanReportPage({
                 <div className="empty-state compact">
                   <FileText size={22} />
                   <h3>No public PDFs indexed for this search</h3>
-                  <p>Check the Delhi official portals directly (MCD, Delhi Fire Service, DORIS, eCourts).</p>
+                  <p>Check the official municipal, fire safety, registration, and court portals directly.</p>
                 </div>
               )}
             </div>
@@ -1574,9 +1667,9 @@ export function ScanReportPage({
               <div className="clean-tab-header">
                 <div>
                   <span className="eyebrow">Campus &amp; hostel images</span>
-                  <h2>Verified hostel photos ({images.length})</h2>
+                  <h2>Hostel photos ({images.length})</h2>
                 </div>
-                <small>Pulled from college portals and property pages (Reddit images excluded to avoid memes).</small>
+                <small>Photos gathered from college portals and property pages (unrelated social posts excluded).</small>
               </div>
               <HostelGallery images={images} />
             </div>
@@ -1598,15 +1691,17 @@ export function ScanReportPage({
             <div className="tab-panel">
               <div className="clean-tab-header">
                 <div>
-                  <span className="eyebrow">Filtered campus Reddit discussions</span>
-                  <h2>What students say on Reddit ({redditSources.length})</h2>
+                  <span className="eyebrow">Third-party conversations</span>
+                  <h2>What is being said out there ({redditSources.length})</h2>
                 </div>
-                <small>Cross-checked for exact college identity; comments parsed for real fees and day-to-day reality.</small>
+                <small>
+                  Reddit discussions are student-generated feedback filtered to match this hostel and college.
+                </small>
               </div>
 
               {scan.analysis?.reddit_summary?.consensus_summary && (
                 <div className="summary-box reveal-card">
-                  <strong>Reddit student takeaway</strong>
+                  <strong>Reddit takeaway</strong>
                   <p>
                     <SentenceTypewriter
                       text={scan.analysis.reddit_summary.consensus_summary}
@@ -1619,7 +1714,7 @@ export function ScanReportPage({
 
               {studentQuotes.length > 0 && (
                 <section className="analysis-section reveal-card">
-                  <h3>Direct student quotes &amp; fee notes</h3>
+                  <h3>Quoted student feedback &amp; fee notes</h3>
                   <div className="student-quotes-grid stagger-list">
                     {studentQuotes.map((q, idx) => (
                       <blockquote
@@ -1628,7 +1723,7 @@ export function ScanReportPage({
                         style={{ '--sibling-index': idx + 1 } as CSSProperties}
                       >
                         <div className="quote-card-head">
-                          <span className="quote-topic-pill">{q.topic || 'Student quote'}</span>
+                          <span className="quote-topic-pill">{q.topic || 'Student note'}</span>
                           <Quote size={14} aria-hidden="true" />
                         </div>
                         <p>“{q.quote}”</p>
@@ -1647,18 +1742,18 @@ export function ScanReportPage({
                 <div className="source-card-grid stagger-list">
                   {redditSources.map((post, idx) => (
                     <article
-                      className="source-card clean-reddit-card stagger-item"
+                      className="reddit-card stagger-item"
                       key={post.id}
                       style={{ '--sibling-index': idx + 1 } as CSSProperties}
                     >
                       <div className="reddit-card-meta">
-                        <span className="source-kind">{post.site_name || 'reddit.com'}</span>
+                        <span>{post.site_name || 'reddit.com'}</span>
                         <span>{new Date(post.retrieved_at).toLocaleDateString()}</span>
                       </div>
-                      <h4>{post.title}</h4>
+                      <h3>{post.title}</h3>
                       {post.excerpt && <p className="excerpt-clamp">{post.excerpt}</p>}
                       <a className="text-link" href={post.source_url} target="_blank" rel="noreferrer">
-                        Open Reddit discussion <ArrowUpRight size={14} />
+                        Open original on Reddit <ArrowUpRight size={14} />
                       </a>
                     </article>
                   ))}
@@ -1667,8 +1762,8 @@ export function ScanReportPage({
                 <div className="external-note">
                   <span className="reddit-mark">r/</span>
                   <div>
-                    <strong>No exact Reddit thread matched this hostel and institute</strong>
-                    <p>Open Reddit&apos;s public search to check broader threads manually.</p>
+                    <strong>No exact Reddit thread matched this hostel and college</strong>
+                    <p>Open Reddit&apos;s public search to browse related conversations directly.</p>
                     <a className="text-link" href={`https://www.reddit.com/search/?q=${redditQuery}`} target="_blank" rel="noreferrer">
                       Search Reddit directly <ArrowUpRight size={14} />
                     </a>
@@ -1678,12 +1773,12 @@ export function ScanReportPage({
             </div>
           )}
 
-          {tab === 'All Sources' && (
+          {tab === 'Sources' && (
             <div className="tab-panel">
               <div className="clean-tab-header">
                 <div>
-                  <span className="eyebrow">Saved in Supabase (180-day cache)</span>
-                  <h2>Verified web sources ({filteredAllSources.length})</h2>
+                  <span className="eyebrow">Open the evidence at its source</span>
+                  <h2>Public web sources ({filteredAllSources.length})</h2>
                 </div>
                 <div className="theater-topic-pills" role="group" aria-label="Filter web sources by type">
                   {[
@@ -1975,15 +2070,15 @@ export function DashboardScansSection() {
   return (
     <>
       <div className="section-heading compact-heading">
-        <h2>Saved &amp; cached PG web scans</h2>
+        <h2>Saved &amp; researched stays</h2>
         <Link className="text-link" to="/explore">
-          Scan a PG <ArrowRight size={15} />
+          Check a PG <ArrowRight size={15} />
         </Link>
       </div>
       {loading ? (
         <div className="empty-state compact">
           <Sparkles />
-          <p>Loading TinyFish web scans…</p>
+          <p>Loading researched stays…</p>
         </div>
       ) : savedScans.length > 0 ? (
         <div className="property-grid">
@@ -1999,18 +2094,18 @@ export function DashboardScansSection() {
         </div>
       ) : (
         <div className="empty-state compact">
-          <Radar size={22} />
-          <h3>No PG web scans cached yet</h3>
-          <p>Run a TinyFish scan on Explore to save official PDFs, fee breakdowns, and Reddit threads in Supabase.</p>
+          <Compass size={22} />
+          <h3>No researched stays saved yet</h3>
+          <p>Look up any PG or hostel on Explore to keep its fee breakdown, paperwork clues, and student notes here.</p>
           <Link to="/explore" className="text-link">
-            Open Explore &amp; Scan <ArrowRight size={15} />
+            Explore stays <ArrowRight size={15} />
           </Link>
         </div>
       )}
       {recentScans.length > 0 && savedScans.length > 0 && (
         <>
           <div className="section-heading compact-heading">
-            <h2>Recently viewed web scans</h2>
+            <h2>Recently checked hostels</h2>
           </div>
           <div className="property-grid recent-grid">
             {recentScans.slice(0, 3).map((s) => (
