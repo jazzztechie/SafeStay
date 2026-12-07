@@ -30,6 +30,7 @@ import {
 import { disclaimer, type Property } from '../data'
 import { useAuth } from '../lib/AuthContext'
 import { isSupabaseConfigured, supabase } from '../lib/supabase'
+import { formatShortFee, isValidFeeText } from '../lib/useProperties'
 
 const apiBase = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '')
 
@@ -377,10 +378,7 @@ export function ScanSummaryCard({ scan, defaultTab }: { scan: PublicScan; defaul
   const baseTarget = scan.property_id ? `/property/${scan.property_id}` : `/scan/${scan.id}`
   const target = !scan.property_id && defaultTab ? `${baseTarget}?tab=${encodeURIComponent(defaultTab)}` : baseTarget
   const typeLine = [pg?.accommodation_type || 'PG / Hostel', (pg?.room_sharing || []).join(', ')].filter(Boolean).join(' · ')
-  const rentLine =
-    pg?.rent_display && pg.rent_display !== 'Not published in fetched pages'
-      ? pg.rent_display
-      : 'Check fee breakdown inside'
+  const rentLine = formatShortFee(pg?.rent_display) || 'Ask for fees'
   const foodCoolingLine = [
     pg?.ac_availability && pg.ac_availability !== 'Not specified in fetched pages' ? pg.ac_availability : 'Cooling not specified',
     pg?.food_and_meals?.length ? pg.food_and_meals.slice(0, 2).join(', ') : 'Mess info inside',
@@ -943,6 +941,7 @@ const BLOCKED_PHOTO_SUBSTRINGS = [
   'getmyuni.', 'collegepravesh.', 'sarvgyan.', 'jagranjosh.', 'vidyavision.',
   'universitykart.', 'admissionindia.', 'justdial.', 'sulekha.', 'magicbricks.',
   '99acres.', 'housing.com', 'nobroker.', 'amity', 'nitgoa',
+  'header-image', 'home-banners', 'ico-skip', 'screenreader', '/themes/',
 ]
 
 export function isOfficialHostelPhoto(img: HostelImage): boolean {
@@ -1039,7 +1038,7 @@ export function AnalysisBreakdown({
           <div className="pg-facts-grid stagger-list">
             {[
               ['Type', pg.accommodation_type || 'PG / Hostel'],
-              ['Rent & fees', pg.rent_display || 'Not published online'],
+              ['Rent & fees', isValidFeeText(pg.rent_display) ? pg.rent_display : 'Ask for fees'],
               ['AC / Cooling', pg.ac_availability || 'Not specified'],
               ['Room sharing', pg.room_sharing?.length ? pg.room_sharing.join(', ') : 'Not specified'],
               ['Building & scale', pg.building_and_scale?.length ? pg.building_and_scale.join(' · ') : 'Not stated online'],
@@ -1523,11 +1522,9 @@ export function ScanReportPage({
           <div className="scan-header-actions">
             <div className="detail-price">
               <strong>
-                {pg?.rent_display && pg.rent_display !== 'Not published in fetched pages'
-                  ? pg.rent_display
-                  : 'Ask for fees'}
+                {formatShortFee(pg?.rent_display) || 'Ask for fees'}
               </strong>
-              <span>{pg?.rent_values?.length ? 'reported fees' : 'confirm on visit'}</span>
+              <span>{isValidFeeText(pg?.rent_display) ? 'reported fees' : 'confirm on visit'}</span>
             </div>
             <div className="scan-button-row">
               <button type="button" className="button button-outline button-small" onClick={() => setPaused((p) => !p)}>

@@ -82,7 +82,8 @@ BAD_IMAGE_TOKENS = (
     'sprite', 'badge', 'emoji', '.svg', 'pixel', '1x1', 'doubleclick', 'googlesyndication',
     'adservice', 'award', 'placeholder', 'default-user', 'profile', 'banner',
     'google-play', 'app-store', 'play-store', 'appstore', 'playstore', 'whatsapp',
-    'screenreader', 'skip', 'themes/custom', '/_next/static/', 'team.jpeg', 'team.jpg',
+    'screenreader', 'skip', 'themes/custom', '/themes/', 'header-image', 'home-banners',
+    'ico-skip', '/_next/static/', 'team.jpeg', 'team.jpg',
     'collegedunia%20team', 'author', 'accessibility', 'footer', 'social', 'widget', 'bg50',
 )
 
@@ -114,7 +115,7 @@ def extract_hostel_images(sources: list[dict]) -> list[dict]:
     blocked_photo_domains = (
         'collegedunia.', 'shiksha.', 'zollege.', 'collegebatch.', 'careers360.',
         'getmyuni.', 'collegepravesh.', 'justdial.', 'reddit.com', 'redd.it', 'imgur.com',
-        'amity', 'nitgoa',
+        'amity', 'nitgoa', 'header-image', 'home-banners', 'ico-skip', 'screenreader',
     )
     candidates: list[tuple[tuple[int, int], dict]] = []
     seen_paths: set[str] = set()
@@ -317,7 +318,7 @@ def analyze_scan_results(
         low, high = unique_rents[0], unique_rents[-1]
         rent_display = f"₹{low:,}" if low == high else f"₹{low:,} – ₹{high:,}"
     else:
-        rent_display = 'Not published in fetched pages'
+        rent_display = 'Ask for fees'
 
     pg_details = {
         'accommodation_type': ', '.join(gender_type) if gender_type else 'Hostel / PG',
@@ -431,9 +432,9 @@ async def synthesize_with_gemini(
     if not settings.vision_api_url or not settings.vision_api_key:
         return baseline
 
-    # Pack rich source + PDF + Reddit comment content within ~48k chars for fast Gemini latency.
+    # Pack rich source + PDF + Reddit comment content within ~32k chars for fast, reliable Gemini latency.
     context_blocks: list[str] = []
-    budget = 48000
+    budget = 32000
     prioritized = sorted(
         sources,
         key=lambda s: {'official': 0, 'property_site': 1, 'review_platform': 2, 'reddit': 3}.get(s.get('source_type') or 'other', 4),
@@ -472,7 +473,7 @@ async def synthesize_with_gemini(
         '  "overview_summary": "3-4 clear sentences summarizing capacity, rent/fees, food, safety records, and real student feedback.",\n'
         '  "pg_details": {\n'
         '    "accommodation_type": "e.g. Girls Hostel / Boys & Girls Hostel / PG",\n'
-        '    "rent_display": "concise fee/rent range summary e.g. ₹4,500-₹6,000/mo room (₹63,500-₹78,500/yr); mess ₹3,150-₹4,000/mo",\n'
+        '    "rent_display": "STRICT: return ONLY a concise rupee figure/range (e.g. ₹4,500/mo room; mess ₹3,150/mo OR ₹95,000-₹1,60,000/yr) OR literal \'Ask for fees\' if no rupee number appears in sources. NEVER write long explanation sentences here.",\n'
         '    "fee_breakdown": [{"item": "fee label", "amount": "exact rupee amount", "note": "frequency/refundability", "source_kind": "Official record or Student-reported (Reddit/Reviews)"}],\n'
         '    "room_sharing": ["Single", "Double"],\n'
         '    "ac_availability": "clear status noting AC/non-AC/cooler policies and any conflicting student vs brochure claims",\n'
@@ -497,7 +498,7 @@ async def synthesize_with_gemini(
         '  },\n'
         '  "reddit_summary": {\n'
         '    "consensus_summary": "2-3 sentences summarizing ONLY Reddit threads specifically about this hostel/college.",\n'
-        '    "student_quotes": [{"quote": "concise real student quote or paraphrased comment from fetched Reddit text (under 220 chars)", "topic": "choose ONE label only: Fees OR Food & Mess OR Rooms & AC OR Wi-Fi & Infra OR Curfew & Rules OR Overall Vibe", "thread_title": "Reddit post title", "source_url": "exact Reddit URL from FETCHED SOURCES"}]\n'
+        '    "student_quotes": [{"quote": "extract 2-4 concise real student quotes or paraphrased comments from fetched Reddit text whenever Reddit threads exist (under 220 chars)", "topic": "choose ONE label only: Fees OR Food & Mess OR Rooms & AC OR Wi-Fi & Infra OR Curfew & Rules OR Overall Vibe", "thread_title": "Reddit post title", "source_url": "exact Reddit URL from FETCHED SOURCES"}]\n'
         '  },\n'
         '  "data_gaps": ["clear bullet items of what could not be verified online"]\n'
         "}\n\n"
@@ -510,7 +511,7 @@ async def synthesize_with_gemini(
         endpoint += '/chat/completions'
 
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=5.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(26.0, connect=6.0)) as client:
             resp = await client.post(
                 endpoint,
                 headers={'Authorization': f'Bearer {settings.vision_api_key}', 'Content-Type': 'application/json'},
@@ -547,7 +548,17 @@ async def synthesize_with_gemini(
         bp = dict(baseline['pg_details'])
         for key in ('accommodation_type', 'rent_display', 'ac_availability', 'food_summary'):
             if isinstance(gp.get(key), str) and gp[key].strip():
-                bp[key] = gp[key].strip()
+                val = gp[key].strip()
+                if key == 'rent_display':
+                    val_lower = val.lower()
+                    has_digit = bool(re.search(r'[₹0-9]', val))
+                    is_excuse = any(p in val_lower for p in (
+                        'not published', 'not specified', 'managed internally',
+                        'not explicitly quantified', 'ask for', 'unavailable',
+                    ))
+                    if not has_digit or is_excuse or len(val) > 130:
+                        val = bp.get('rent_display') or 'Ask for fees'
+                bp[key] = val
         for key in ('fee_breakdown', 'room_sharing', 'building_and_scale', 'food_and_meals', 'amenities', 'deposit_mentions', 'rules_and_curfew'):
             if isinstance(gp.get(key), list) and gp[key]:
                 bp[key] = gp[key][:12]

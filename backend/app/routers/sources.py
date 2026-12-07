@@ -23,7 +23,7 @@ TINYFISH_SEARCH = 'https://api.search.tinyfish.ai'
 TINYFISH_FETCH = 'https://api.fetch.tinyfish.ai'
 NOMINATIM_REVERSE = 'https://nominatim.openstreetmap.org/reverse'
 SCAN_FRESH_DAYS = 180
-MAX_FETCH_URLS = 10
+MAX_FETCH_URLS = 11
 
 STOP_TOKENS = {
     'hostel', 'pg', 'paying', 'guest', 'accommodation', 'stay', 'boys', 'girls',
@@ -73,6 +73,7 @@ BLOCKED_PHOTO_HOSTS = (
 OTHER_COLLEGE_PHOTO_TOKENS = (
     'amity', 'sharda', 'galgotias', 'bennett', 'manipal', 'vit.ac', 'srm', 'lpu',
     'chitkara', 'chandigarh', 'nitgoa', 'iitb', 'iitm', 'iitk',
+    'header-image', 'home-banners', 'ico-skip', 'screenreader', '/themes/',
 )
 
 
@@ -186,12 +187,10 @@ def _is_allowed_official_photo(
             or any(inst in src_host for inst in target_insts)
         ):
             return False
-        # Require image host to match the official site domain or belong to the same campus/edu/gov CDN.
+        # Require image host AND source host to match the target institute's official domains.
         return bool(
             any(_host_matches_domain(img_host, d) for d in allowed_domains)
             or any(inst in img_host for inst in target_insts)
-            or img_host.endswith('.ac.in')
-            or img_host.endswith('.gov.in')
         )
     # Non-institute PG: only allow official site or verified property-own domain whose host matches property tokens.
     if source_type == 'official':
@@ -357,11 +356,11 @@ def _build_search_queries(name: str, address: str, locality: str, city: str) -> 
         )
         dfs_terms = ' OR '.join(dict.fromkeys([f'"{name}"', *(alias_parts[:1]), *(f'"{inst.upper()}"' for inst in sorted(target_insts))]))
         queries = [
-            (f'({site_filter}) ("hostel" OR "mandatory disclosure" OR "fire" OR "building" OR "information bulletin" OR "fee")', 'official'),
-            (f'({inst_terms}) {locality or city} ("Fire NOC" OR "Fire Safety" OR "Sanctioned Building Plan" OR "Mandatory Disclosure" OR "AQAR") filetype:pdf', 'official'),
+            (f'({site_filter}) ("hostel" OR "kaveri" OR "krishna" OR "pratap") ("fee" OR "fees" OR "bulletin" OR "charges" OR "allotment" OR "notice")', 'official'),
+            (f'({site_filter}) ("mandatory disclosure" OR "AQAR" OR "fire" OR "sanctioned building plan" OR "fire safety")', 'official'),
+            (f'({inst_terms}) {locality or city} ("Fire NOC" OR "Fire Safety" OR "Sanctioned Building Plan" OR "Mandatory Disclosure" OR "Information Bulletin") filetype:pdf', 'official'),
             (f'site:dfs.delhi.gov.in ({dfs_terms})', 'official'),
-            (f'{identity} {alias_hint} official hostel brochure fee structure rules allotment', 'official'),
-            (f'"{name}" {alias_hint} {area} hostel reviews fees mess facilities', 'review_platform'),
+            (f'"{name}" {alias_hint} {area} hostel PG reviews fees mess rooms curfew facilities', 'review_platform'),
             (f'site:reddit.com ({reddit_terms}) hostel OR PG OR room OR mess OR curfew OR review', 'reddit'),
             (f'site:reddit.com ({reddit_terms}) (hostel fees OR mess fees OR annual fee OR total fee)', 'reddit'),
         ]
@@ -401,6 +400,39 @@ def _canonical_hostel_key(name: str, analysis: dict | None = None, locality: str
     return ' '.join(parts) or name.strip().lower()
 
 
+def _is_valid_fee_text(raw: object) -> bool:
+    if not isinstance(raw, str):
+        return False
+    val = raw.strip()
+    if not val or len(val) > 130:
+        return False
+    lower = val.lower()
+    if any(p in lower for p in (
+        'not published', 'not specified', 'managed internally',
+        'not explicitly quantified', 'ask for fees', 'ask for rent', 'unavailable',
+    )):
+        return False
+    return bool(re.search(r'[₹0-9]', val))
+
+
+def _scan_quality_score(scan: dict, name: str, locality: str) -> tuple:
+    analysis = _sanitize_analysis(scan.get('analysis'), name, locality)
+    pg = analysis.get('pg_details') or {}
+    has_fee = 1 if _is_valid_fee_text(pg.get('rent_display')) else 0
+    quotes = len(((analysis.get('reddit_summary') or {}).get('student_quotes')) or [])
+    imgs = len(analysis.get('hostel_images') or [])
+    is_done = 1 if scan.get('status') == 'completed' else 0
+    return (
+        has_fee,
+        1 if quotes > 0 else 0,
+        1 if imgs > 0 else 0,
+        is_done,
+        scan.get('documents_found') or 0,
+        scan.get('sources_found') or 0,
+        scan.get('started_at') or '',
+    )
+
+
 def _sanitize_analysis(analysis: dict | None, name: str, locality: str) -> dict:
     if not isinstance(analysis, dict):
         return {}
@@ -408,6 +440,9 @@ def _sanitize_analysis(analysis: dict | None, name: str, locality: str) -> dict:
     overview = cleaned.get('overview_summary')
     if isinstance(overview, str) and 'tinyfish' in overview.lower():
         cleaned['overview_summary'] = re.sub(r'\bTinyFish\s+scanned\b', 'Reviewed', overview, flags=re.IGNORECASE)
+    pg = cleaned.get('pg_details')
+    if isinstance(pg, dict) and not _is_valid_fee_text(pg.get('rent_display')):
+        cleaned['pg_details'] = {**pg, 'rent_display': 'Ask for fees'}
     imgs = cleaned.get('hostel_images')
     if isinstance(imgs, list):
         target_insts = _detect_target_institutes(name, locality)
@@ -587,23 +622,42 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                 'analysis': stage1_analysis,
             }).eq('id', scan_id).execute()
 
-            # Stage 2 (~12-18s): Pick top official URLs + PDFs first (for fees, disclosures & campus photos), then reviews & 3 Reddit threads.
+            # Stage 2 (~12-18s): Balanced fetch across hostel fee notices/bulletins, safety disclosures, official gallery pages, reviews & Reddit.
             target_insts = _detect_target_institutes(name, locality)
             buckets: dict[str, list[str]] = {'official': [], 'property_site': [], 'review_platform': [], 'reddit': [], 'other': []}
             for url, entry in entries.items():
                 buckets.setdefault(entry['source_type'], buckets['other']).append(url)
-            buckets['official'].sort(key=lambda u: (
-                0 if any(k in u.lower() for k in ('mandatory', 'disclosure', 'fire', 'building', 'dfs.delhi', 'bulletin', 'hostel', 'fee', 'aqar', 'kaveri')) else 1,
-                1 if _looks_like_pdf(u) else 0,
-            ))
-            buckets['property_site'].sort(key=lambda u: 0 if any(k in u.lower() for k in ('hostel', 'fee', 'facility', 'campus')) else 1)
-            buckets['reddit'].sort(key=lambda u: 0 if any(k in (u + entries[u]['title']).lower() for k in ('fee', 'fees', 'mess', 'review', 'kaveri')) else 1)
+
+            def _blob(u: str) -> str:
+                e = entries[u]
+                return f"{u} {e.get('title', '')} {e.get('excerpt', '')}".lower()
+
+            fee_official = [
+                u for u in buckets['official']
+                if any(k in _blob(u) for k in ('fee', 'fees', 'charge', 'bulletin', 'hostel', 'allotment', 'kaveri', 'krishna', 'pratap', 'mahendra'))
+            ]
+            fee_official.sort(key=lambda u: (0 if any(k in _blob(u) for k in ('fee', 'bulletin', 'charges', 'annual-fee')) else 1, 0 if any(k in u.lower() for k in OFFICIAL_DOMAINS.get(next(iter(target_insts), ''), ())) else 1))
+
+            safety_official = [
+                u for u in buckets['official']
+                if any(k in _blob(u) for k in ('mandatory', 'disclosure', 'fire', 'building', 'dfs.delhi', 'aqar', 'sanctioned', 'noc'))
+            ]
+            html_official = [
+                u for u in buckets['official']
+                if not _looks_like_pdf(u) and any(k in _blob(u) for k in ('hostel', 'studentlife', 'campus', 'gallery', 'infra', 'raja-mahendra'))
+            ]
+            html_official.sort(key=lambda u: 0 if any(k in u.lower() for k in ('hostel', 'pratap', 'kaveri', 'studentlife', 'gallery')) else 1)
+
+            buckets['property_site'].sort(key=lambda u: 0 if any(k in _blob(u) for k in ('hostel', 'fee', 'facility', 'campus')) else 1)
+            buckets['reddit'].sort(key=lambda u: 0 if any(k in _blob(u) for k in ('fee', 'fees', 'mess', 'review', 'kaveri', 'pratap')) else 1)
 
             fetch_urls: list[str] = []
-            for u in buckets['official'][:5] + buckets['property_site'][:1] + buckets['review_platform'][:1] + buckets['reddit'][:3]:
+            for u in html_official[:2] + fee_official[:2] + safety_official[:2] + buckets['official'][:2] + buckets['property_site'][:1] + buckets['review_platform'][:1] + buckets['reddit'][:3]:
+                if len(fetch_urls) >= MAX_FETCH_URLS:
+                    break
                 if u not in fetch_urls:
                     fetch_urls.append(u)
-            for b in buckets.values():
+            for b in (buckets['reddit'], buckets['official'], buckets['review_platform'], buckets['property_site'], buckets['other']):
                 for u in b:
                     if len(fetch_urls) >= MAX_FETCH_URLS:
                         break
@@ -994,7 +1048,7 @@ async def property_sources_public(property_id: str, request: Request):
     def _q_latest_scan():
         return db.table('property_scans').select(
             'id,status,started_at,completed_at,sources_found,documents_found,analysis'
-        ).eq('property_id', property_id).in_('status', ['completed', 'partial']).order('started_at', desc=True).limit(1).execute().data or []
+        ).eq('property_id', property_id).in_('status', ['completed', 'partial']).order('started_at', desc=True).limit(8).execute().data or []
 
     listing, scans = await asyncio.gather(
         asyncio.to_thread(_q_listing),
@@ -1003,7 +1057,13 @@ async def property_sources_public(property_id: str, request: Request):
     if not listing:
         raise HTTPException(404, 'Published property not found.')
 
-    latest_scan_id = scans[0]['id'] if scans else None
+    best_scan = (
+        max(scans, key=lambda sc: _scan_quality_score(sc, listing.get('name') or '', listing.get('locality') or ''))
+        if scans
+        else None
+    )
+    ordered_scans = [best_scan, *[s for s in scans if s is not best_scan]] if best_scan else []
+    latest_scan_id = best_scan['id'] if best_scan else None
 
     def _q_sources():
         if latest_scan_id:
@@ -1033,7 +1093,7 @@ async def property_sources_public(property_id: str, request: Request):
     )
     gmaps = _google_maps_url(listing.get('name') or '', listing.get('address'), listing.get('locality') or '', listing.get('city') or 'Delhi')
     latest_analysis = _sanitize_analysis(
-        (scans[0].get('analysis') if scans else None),
+        (best_scan.get('analysis') if best_scan else None),
         listing.get('name') or '',
         listing.get('locality') or '',
     )
@@ -1047,7 +1107,7 @@ async def property_sources_public(property_id: str, request: Request):
             gmaps,
         )
     return {
-        'scans': scans,
+        'scans': ordered_scans[:1],
         'sources': sources,
         'documents': documents,
         'analysis': latest_analysis,

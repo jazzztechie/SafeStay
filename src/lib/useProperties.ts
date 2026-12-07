@@ -8,21 +8,46 @@ const BLOCKED_COVER_SUBSTRINGS = [
   'getmyuni.', 'collegepravesh.', 'sarvgyan.', 'jagranjosh.', 'vidyavision.',
   'universitykart.', 'admissionindia.', 'justdial.', 'sulekha.', 'magicbricks.',
   '99acres.', 'housing.com', 'nobroker.', 'amity', 'nitgoa', 'ico-skip',
-  'screenreader', 'team.jpeg', 'bg50',
+  'screenreader', 'team.jpeg', 'bg50', 'header-image', 'home-banners', '/themes/',
 ]
 
-function isAllowedCoverUrl(img: { url?: string; source_type?: string }): boolean {
+export function isValidFeeText(raw?: string | null): boolean {
+  const val = (raw || '').trim()
+  if (!val || val.length > 130) return false
+  const lower = val.toLowerCase()
+  if (
+    lower.includes('not published') ||
+    lower.includes('not specified') ||
+    lower.includes('managed internally') ||
+    lower.includes('not explicitly quantified') ||
+    lower.includes('ask for') ||
+    lower.includes('unavailable')
+  ) {
+    return false
+  }
+  return /[₹0-9]/.test(val)
+}
+
+export function formatShortFee(raw?: string | null): string {
+  if (!isValidFeeText(raw)) return ''
+  const first = String(raw).split(';')[0].trim()
+  return first.length > 48 ? first.slice(0, 46).trimEnd() + '…' : first
+}
+
+function isAllowedCoverUrl(img: { url?: string; source_type?: string }, collegeHint = ''): boolean {
   const url = (img.url || '').trim()
   if (!url.startsWith('https://')) return false
   const srcType = (img.source_type || '').toLowerCase()
   if (srcType !== 'official' && srcType !== 'property_site') return false
   const lower = url.toLowerCase()
-  return !BLOCKED_COVER_SUBSTRINGS.some((tok) => lower.includes(tok))
+  if (BLOCKED_COVER_SUBSTRINGS.some((tok) => lower.includes(tok))) return false
+  if (collegeHint.toLowerCase().includes('igdtuw') && lower.includes('aud.delhi.gov.in')) return false
+  return true
 }
 
-function firstOfficialImageFromAnalysis(analysis: any): string {
+function firstOfficialImageFromAnalysis(analysis: any, collegeHint = ''): string {
   const list = Array.isArray(analysis?.hostel_images) ? analysis.hostel_images : []
-  const hit = list.find((img: any) => img && isAllowedCoverUrl(img))
+  const hit = list.find((img: any) => img && isAllowedCoverUrl(img, collegeHint))
   return hit?.url || ''
 }
 
@@ -51,7 +76,7 @@ export function useProperties() {
         .order('created_at', { ascending: false }),
       supabase
         .from('property_scans')
-        .select('id,property_id,status,started_at,documents_found,sources_found,analysis')
+        .select('id,property_id,status,started_at,documents_found,sources_found,search_name,analysis')
         .in('status', ['completed', 'partial'])
         .not('property_id', 'is', null)
         .order('started_at', { ascending: false })
@@ -64,21 +89,26 @@ export function useProperties() {
         return
       }
 
+      const propNameById = new Map<string, string>()
+      for (const r of propRes.data ?? []) {
+        propNameById.set(r.id, `${r.name || ''} ${r.nearby_college || ''}`)
+      }
+
       const bestScanByProp = new Map<string, any>()
+      const scoreScan = (s: any) => {
+        const hint = propNameById.get(s.property_id) || s.search_name || ''
+        const imgs = Array.isArray(s.analysis?.hostel_images)
+          ? s.analysis.hostel_images.filter((x: any) => x && isAllowedCoverUrl(x, hint)).length
+          : 0
+        const hasFee = isValidFeeText(s.analysis?.pg_details?.rent_display) ? 1 : 0
+        const hasQuotes = Array.isArray(s.analysis?.reddit_summary?.student_quotes) && s.analysis.reddit_summary.student_quotes.length > 0 ? 1 : 0
+        const isDone = s.status === 'completed' ? 1 : 0
+        return hasFee * 100000 + hasQuotes * 10000 + (imgs > 0 ? 1000 : 0) + isDone * 100 + (s.documents_found || 0)
+      }
       for (const s of scanRes.data ?? []) {
         if (!s.property_id) continue
         const prev = bestScanByProp.get(s.property_id)
-        const sImgs = Array.isArray(s.analysis?.hostel_images)
-          ? s.analysis.hostel_images.filter((x: any) => x && isAllowedCoverUrl(x)).length
-          : 0
-        const prevImgs = prev && Array.isArray(prev.analysis?.hostel_images)
-          ? prev.analysis.hostel_images.filter((x: any) => x && isAllowedCoverUrl(x)).length
-          : 0
-        const sFee = s.analysis?.pg_details?.rent_display && !String(s.analysis.pg_details.rent_display).toLowerCase().includes('not published') ? 1 : 0
-        const prevFee = prev?.analysis?.pg_details?.rent_display && !String(prev.analysis.pg_details.rent_display).toLowerCase().includes('not published') ? 1 : 0
-        const score = (s.status === 'completed' ? 1000 : 0) + sImgs * 50 + sFee * 20 + (s.documents_found || 0)
-        const prevScore = prev ? (prev.status === 'completed' ? 1000 : 0) + prevImgs * 50 + prevFee * 20 + (prev.documents_found || 0) : -1
-        if (!prev || score > prevScore) {
+        if (!prev || scoreScan(s) > scoreScan(prev)) {
           bestScanByProp.set(s.property_id, s)
         }
       }
@@ -87,6 +117,7 @@ export function useProperties() {
         (propRes.data ?? []).map(async (row: any) => {
           const scan = bestScanByProp.get(row.id)
           const analysis = scan?.analysis || undefined
+          const hint = `${row.name || ''} ${row.nearby_college || ''} ${scan?.search_name || ''}`
           const photoPath = row.property_photos?.[0]?.storage_path
           let image = ''
           if (photoPath) {
@@ -94,21 +125,20 @@ export function useProperties() {
             image = signed?.signedUrl || ''
           }
           if (!image && analysis) {
-            image = firstOfficialImageFromAnalysis(analysis)
+            image = firstOfficialImageFromAnalysis(analysis, hint)
           }
 
           const rawRentDisplay = String(analysis?.pg_details?.rent_display || '').trim()
-          const feeSummary =
-            rawRentDisplay && !rawRentDisplay.toLowerCase().includes('not published') && !rawRentDisplay.toLowerCase().includes('not specified')
-              ? rawRentDisplay
-              : ''
+          const feeSummary = isValidFeeText(rawRentDisplay) ? rawRentDisplay : ''
 
           const officialName = String(analysis?.official_identity?.official_name || '').trim()
           const scanName = String(scan?.search_name || '').trim()
-          const displayName =
-            row.name === row.name.toLowerCase() && (scanName || officialName)
-              ? (scanName || officialName)
-              : row.name
+          let displayName = row.name
+          if (row.name === row.name.toLowerCase() && (scanName || officialName)) {
+            displayName = scanName || officialName
+          } else if (/maharaja\s+pratap/i.test(row.name) && /raja\s+mahendra\s+pratap/i.test(officialName)) {
+            displayName = officialName
+          }
 
           const inferredCollege =
             row.nearby_college ||
@@ -136,8 +166,16 @@ export function useProperties() {
                 overview_summary: typeof analysis.overview_summary === 'string'
                   ? analysis.overview_summary.replace(/\bTinyFish\s+scanned\b/gi, 'Reviewed')
                   : analysis.overview_summary,
+                pg_details: analysis.pg_details
+                  ? {
+                      ...analysis.pg_details,
+                      rent_display: isValidFeeText(analysis.pg_details.rent_display)
+                        ? analysis.pg_details.rent_display
+                        : 'Ask for fees',
+                    }
+                  : undefined,
                 hostel_images: Array.isArray(analysis.hostel_images)
-                  ? analysis.hostel_images.filter((x: any) => x && isAllowedCoverUrl(x))
+                  ? analysis.hostel_images.filter((x: any) => x && isAllowedCoverUrl(x, hint))
                   : [],
               }
             : undefined
