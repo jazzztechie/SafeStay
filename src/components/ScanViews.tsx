@@ -1935,3 +1935,90 @@ export function UserDashboard({
     </Shell>
   )
 }
+
+export function DashboardScansSection() {
+  const { user } = useAuth()
+  const [savedScanIds, setSavedScanIds] = useState<string[]>([])
+  const [allScans, setAllScans] = useState<PublicScan[]>([])
+  const [loading, setLoading] = useState(isSupabaseConfigured)
+
+  useEffect(() => {
+    let active = true
+    async function load() {
+      setLoading(true)
+      try {
+        const scansData = await fetchPublicScans(24)
+        if (active) setAllScans(scansData)
+        if (supabase && user) {
+          const { data, error } = await supabase.from('saved_scans').select('scan_id')
+          if (active && !error) setSavedScanIds((data || []).map((x) => x.scan_id))
+        } else {
+          setSavedScanIds(getLocalIds(LOCAL_SAVED_SCANS_KEY))
+        }
+      } catch {
+        // Keep empty state gracefully if scan API is unreachable.
+      } finally {
+        if (active) setLoading(false)
+      }
+    }
+    void load()
+    return () => {
+      active = false
+    }
+  }, [user?.id])
+
+  const savedScans = allScans.filter((s) => savedScanIds.includes(s.id))
+  const recentScans = getLocalIds(LOCAL_RECENT_SCANS_KEY)
+    .map((id) => allScans.find((s) => s.id === id))
+    .filter((s): s is PublicScan => Boolean(s))
+
+  return (
+    <>
+      <div className="section-heading compact-heading">
+        <h2>Saved &amp; cached PG web scans</h2>
+        <Link className="text-link" to="/explore">
+          Scan a PG <ArrowRight size={15} />
+        </Link>
+      </div>
+      {loading ? (
+        <div className="empty-state compact">
+          <Sparkles />
+          <p>Loading TinyFish web scans…</p>
+        </div>
+      ) : savedScans.length > 0 ? (
+        <div className="property-grid">
+          {savedScans.map((s) => (
+            <ScanSummaryCard key={s.id} scan={s} />
+          ))}
+        </div>
+      ) : allScans.length > 0 ? (
+        <div className="property-grid">
+          {allScans.slice(0, 6).map((s) => (
+            <ScanSummaryCard key={s.id} scan={s} />
+          ))}
+        </div>
+      ) : (
+        <div className="empty-state compact">
+          <Radar size={22} />
+          <h3>No PG web scans cached yet</h3>
+          <p>Run a TinyFish scan on Explore to save official PDFs, fee breakdowns, and Reddit threads in Supabase.</p>
+          <Link to="/explore" className="text-link">
+            Open Explore &amp; Scan <ArrowRight size={15} />
+          </Link>
+        </div>
+      )}
+      {recentScans.length > 0 && savedScans.length > 0 && (
+        <>
+          <div className="section-heading compact-heading">
+            <h2>Recently viewed web scans</h2>
+          </div>
+          <div className="property-grid recent-grid">
+            {recentScans.slice(0, 3).map((s) => (
+              <ScanSummaryCard key={s.id} scan={s} />
+            ))}
+          </div>
+        </>
+      )}
+    </>
+  )
+}
