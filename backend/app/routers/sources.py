@@ -985,19 +985,52 @@ def get_public_scan(scan_id: str, request: Request):
 
 
 @router.get('/property/{property_id}')
-def property_sources_public(property_id: str, request: Request):
+async def property_sources_public(property_id: str, request: Request):
     db = get_user_db(request)
-    prop = db.table('properties').select('id').eq('id', property_id).eq('published', True).maybe_single().execute().data
-    if not prop:
+
+    def _q_listing():
+        return db.table('properties').select('id,name,address,locality,city,published').eq('id', property_id).eq('published', True).maybe_single().execute().data
+
+    def _q_latest_scan():
+        return db.table('property_scans').select(
+            'id,status,started_at,completed_at,sources_found,documents_found,analysis'
+        ).eq('property_id', property_id).in_('status', ['completed', 'partial']).order('started_at', desc=True).limit(1).execute().data or []
+
+    listing, scans = await asyncio.gather(
+        asyncio.to_thread(_q_listing),
+        asyncio.to_thread(_q_latest_scan),
+    )
+    if not listing:
         raise HTTPException(404, 'Published property not found.')
-    scans = db.table('property_scans').select('id,status,started_at,completed_at,sources_found,documents_found,analysis').eq('property_id', property_id).in_('status', ['completed', 'partial']).order('started_at', desc=True).limit(20).execute().data or []
-    sources = db.table('property_sources').select('id,scan_id,source_type,site_name,title,source_url,excerpt,retrieved_at,match_status,metadata').eq('property_id', property_id).order('retrieved_at', desc=True).limit(100).execute().data or []
-    documents = db.table('property_documents').select('id,scan_id,source_id,title,document_type,document_url,source_url,retrieved_at,match_status').eq('property_id', property_id).order('retrieved_at', desc=True).limit(50).execute().data or []
-    listing = db.table('properties').select('name,address,locality,city').eq('id', property_id).single().execute().data
-    if scans and not sources:
-        sources = db.table('property_sources').select('id,scan_id,source_type,site_name,title,source_url,excerpt,retrieved_at,match_status,metadata').eq('scan_id', scans[0]['id']).order('retrieved_at', desc=True).limit(100).execute().data or []
-    if scans and not documents:
-        documents = db.table('property_documents').select('id,scan_id,source_id,title,document_type,document_url,source_url,retrieved_at,match_status').eq('scan_id', scans[0]['id']).order('retrieved_at', desc=True).limit(50).execute().data or []
+
+    latest_scan_id = scans[0]['id'] if scans else None
+
+    def _q_sources():
+        if latest_scan_id:
+            rows = db.table('property_sources').select(
+                'id,scan_id,source_type,site_name,title,source_url,excerpt,retrieved_at,match_status,metadata'
+            ).eq('scan_id', latest_scan_id).order('retrieved_at', desc=True).limit(80).execute().data or []
+            if rows:
+                return rows
+        return db.table('property_sources').select(
+            'id,scan_id,source_type,site_name,title,source_url,excerpt,retrieved_at,match_status,metadata'
+        ).eq('property_id', property_id).order('retrieved_at', desc=True).limit(80).execute().data or []
+
+    def _q_docs():
+        if latest_scan_id:
+            rows = db.table('property_documents').select(
+                'id,scan_id,source_id,title,document_type,document_url,source_url,retrieved_at,match_status'
+            ).eq('scan_id', latest_scan_id).order('retrieved_at', desc=True).limit(45).execute().data or []
+            if rows:
+                return rows
+        return db.table('property_documents').select(
+            'id,scan_id,source_id,title,document_type,document_url,source_url,retrieved_at,match_status'
+        ).eq('property_id', property_id).order('retrieved_at', desc=True).limit(45).execute().data or []
+
+    sources, documents = await asyncio.gather(
+        asyncio.to_thread(_q_sources),
+        asyncio.to_thread(_q_docs),
+    )
     gmaps = _google_maps_url(listing.get('name') or '', listing.get('address'), listing.get('locality') or '', listing.get('city') or 'Delhi')
     latest_analysis = _sanitize_analysis(
         (scans[0].get('analysis') if scans else None),
