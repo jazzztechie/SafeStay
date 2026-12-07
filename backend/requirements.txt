@@ -5,4 +5,5 @@ supabase>=2.10,<3
 python-multipart>=0.0.18
 opencv-python-headless>=4.10,<5
 reportlab>=4.2,<5
+pypdf>=5.0,<6
 httpx>=0.28,<1

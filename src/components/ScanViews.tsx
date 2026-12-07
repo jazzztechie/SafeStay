@@ -65,6 +65,7 @@ export type SafetyCheckItem = {
   documents: { title: string; document_type: string; document_url: string; source_url: string }[]
   sources: { title: string; site_name: string; source_url: string; excerpt: string }[]
   note: string
+  checked_sites?: string
 }
 
 export type HostelImage = {
@@ -73,6 +74,7 @@ export type HostelImage = {
   source_type: string
   site_name: string
   caption: string
+  match_status?: string
 }
 
 export type ScanAnalysis = {
@@ -81,12 +83,15 @@ export type ScanAnalysis = {
     official_name?: string
     address?: string
     management?: string
+    lat?: number
+    lon?: number
   }
   overview_summary?: string
   safety_checks?: SafetyCheckItem[]
   pg_details?: {
     accommodation_type?: string
     rent_display?: string
+    rent_source_label?: string
     fee_breakdown?: { item: string; amount: string; note?: string; source_kind?: string }[]
     rent_values?: number[]
     rent_sources?: { site_name: string; source_url: string; values: number[] }[]
@@ -98,7 +103,7 @@ export type ScanAnalysis = {
     amenities?: string[]
     deposit_mentions?: string[]
     rules_and_curfew?: string[]
-    field_sources?: { label: string; source_url: string; site_name: string }[]
+    field_sources?: { label: string; source_url: string; site_name: string; source_kind?: string }[]
   }
   reviews_summary?: {
     google_maps_url?: string
@@ -937,18 +942,115 @@ function HostelBuildingLoader({
 
 const BLOCKED_PHOTO_SUBSTRINGS = [
   'reddit.com', 'redd.it', 'redditmedia.com', 'imgur.com',
-  'collegedunia.', 'shiksha.', 'zollege.', 'collegebatch.', 'careers360.',
-  'getmyuni.', 'collegepravesh.', 'sarvgyan.', 'jagranjosh.', 'vidyavision.',
-  'universitykart.', 'admissionindia.', 'justdial.', 'sulekha.', 'magicbricks.',
-  '99acres.', 'housing.com', 'nobroker.', 'amity', 'nitgoa',
-  'header-image', 'home-banners', 'ico-skip', 'screenreader', '/themes/',
+  'amity', 'nitgoa', 'header-image', 'home-banners', 'ico-skip', 'screenreader', '/themes/',
+  '.gov.in', '.nic.in', 'emblem', 'ashoka', 'satyamev', 'ministry', 'seal',
+  'digital-india', 'digitalindia', 'azadi', 'swachh', 'swatch', 'mygov',
+  'gov_logo', 'gov-logo', 'nic.png', 'india-gov', 'g20', 'team.jpeg',
 ]
 
 export function isOfficialHostelPhoto(img: HostelImage): boolean {
   const srcType = (img.source_type || '').toLowerCase()
-  if (srcType !== 'official' && srcType !== 'property_site') return false
   const blob = `${img.url || ''} ${img.source_url || ''} ${img.site_name || ''}`.toLowerCase()
-  return !BLOCKED_PHOTO_SUBSTRINGS.some((token) => blob.includes(token))
+  if (BLOCKED_PHOTO_SUBSTRINGS.some((token) => blob.includes(token))) return false
+  if (srcType === 'official' || srcType === 'property_site') return true
+  if (srcType === 'review_platform') {
+    const trusted = ['justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.', 'collegedunia.', 'shiksha.']
+    return (img.match_status === 'confirmed_match' || img.match_status === 'name_and_address_matched') && trusted.some((t) => blob.includes(t))
+  }
+  return false
+}
+
+const geocodeCache = new Map<string, { lat: number; lon: number } | null>()
+
+export function AddressMapPreview({
+  name,
+  address,
+  locality,
+  city,
+  lat: initialLat,
+  lon: initialLon,
+  googleMapsUrl,
+}: {
+  name: string
+  address?: string
+  locality?: string
+  city?: string
+  lat?: number
+  lon?: number
+  googleMapsUrl?: string
+}) {
+  const query = [address || name, locality, city].filter(Boolean).join(', ')
+  const [coords, setCoords] = useState<{ lat: number; lon: number } | null>(() =>
+    typeof initialLat === 'number' && typeof initialLon === 'number'
+      ? { lat: initialLat, lon: initialLon }
+      : (geocodeCache.get(query) ?? null),
+  )
+
+  useEffect(() => {
+    if (typeof initialLat === 'number' && typeof initialLon === 'number') {
+      setCoords({ lat: initialLat, lon: initialLon })
+      return
+    }
+    if (!query || geocodeCache.has(query)) {
+      setCoords(geocodeCache.get(query) ?? null)
+      return
+    }
+    let active = true
+    fetch(`${apiBase}/api/sources/geocode?q=${encodeURIComponent(query)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active) return
+        const resolved =
+          data && typeof data.lat === 'number' && typeof data.lon === 'number'
+            ? { lat: data.lat, lon: data.lon }
+            : null
+        geocodeCache.set(query, resolved)
+        setCoords(resolved)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [query, initialLat, initialLon])
+
+  const gmapsLink =
+    googleMapsUrl ||
+    `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([name, address, locality, city].filter(Boolean).join(' '))}`
+
+  if (!coords) {
+    return (
+      <div className="address-map-fallback">
+        <a className="button button-outline button-small" href={gmapsLink} target="_blank" rel="noreferrer">
+          <MapPin size={14} /> Open address on Google Maps <ArrowUpRight size={13} />
+        </a>
+      </div>
+    )
+  }
+
+  const delta = 0.0042
+  const bbox = `${(coords.lon - delta).toFixed(5)}%2C${(coords.lat - delta).toFixed(5)}%2C${(coords.lon + delta).toFixed(5)}%2C${(coords.lat + delta).toFixed(5)}`
+  const embedSrc = `https://www.openstreetmap.org/export/embed.html?bbox=${bbox}&layer=mapnik&marker=${coords.lat}%2C${coords.lon}`
+  const osmLink = `https://www.openstreetmap.org/?mlat=${coords.lat}&mlon=${coords.lon}#map=17/${coords.lat}/${coords.lon}`
+
+  return (
+    <div className="address-map-card">
+      <div className="address-map-frame">
+        <iframe
+          title={`Map preview for ${name}`}
+          src={embedSrc}
+          loading="lazy"
+        />
+      </div>
+      <div className="address-map-actions">
+        <a className="text-link" href={gmapsLink} target="_blank" rel="noreferrer">
+          <MapPin size={13} /> Open in Google Maps <ArrowUpRight size={13} />
+        </a>
+        <a className="text-link" href={osmLink} target="_blank" rel="noreferrer">
+          Larger map <ArrowUpRight size={13} />
+        </a>
+      </div>
+    </div>
+  )
 }
 
 export function HostelGallery({ images }: { images?: HostelImage[] }) {
@@ -958,7 +1060,7 @@ export function HostelGallery({ images }: { images?: HostelImage[] }) {
       <div className="empty-state compact">
         <Image size={22} />
         <h3>No official website photos extracted yet</h3>
-        <p>Only verified photos from the hostel or college&apos;s official website appear here (owner and resident photos show on the stay listing).</p>
+        <p>Only verified photos from the hostel/PG&apos;s official website or exact address-matched listings appear here (owner and resident photos show on the stay listing).</p>
       </div>
     )
   }
@@ -989,9 +1091,17 @@ export function HostelGallery({ images }: { images?: HostelImage[] }) {
 export function AnalysisBreakdown({
   analysis,
   paused = false,
+  name,
+  locality,
+  city,
+  googleMapsUrl,
 }: {
   analysis?: ScanAnalysis
   paused?: boolean
+  name?: string
+  locality?: string
+  city?: string
+  googleMapsUrl?: string
 }) {
   if (!analysis || (!analysis.overview_summary && !analysis.pg_details && !analysis.safety_checks?.length)) {
     return (
@@ -1009,17 +1119,30 @@ export function AnalysisBreakdown({
   const gaps = analysis.data_gaps || []
   const images = (analysis.hostel_images || []).filter(isOfficialHostelPhoto)
   const studentQuotes = analysis.reddit_summary?.student_quotes || []
+  const redditConsensus = analysis.reddit_summary?.consensus_summary || ''
+  const mapQueryName = identity?.official_name || name || ''
 
   return (
     <div className="analysis-stack">
-      {identity?.official_name && (
+      {(identity?.official_name || identity?.address || mapQueryName) && (
         <div className="identity-banner reveal-card">
           <div>
-            <small>Identified official name &amp; address</small>
-            <strong>{identity.official_name}</strong>
-            {identity.address && <p>{identity.address}</p>}
-            {identity.management && <span className="identity-mgmt">Managed by {identity.management}</span>}
+            <small>Verified identity &amp; location map</small>
+            {identity?.official_name && <strong>{identity.official_name}</strong>}
+            {identity?.address && <p>{identity.address}</p>}
+            {identity?.management && <span className="identity-mgmt">Managed by {identity.management}</span>}
           </div>
+          {mapQueryName && (
+            <AddressMapPreview
+              name={mapQueryName}
+              address={identity?.address}
+              locality={locality}
+              city={city}
+              lat={identity?.lat}
+              lon={identity?.lon}
+              googleMapsUrl={googleMapsUrl}
+            />
+          )}
         </div>
       )}
 
@@ -1037,16 +1160,17 @@ export function AnalysisBreakdown({
           <h3>Rooms, capacity &amp; facilities</h3>
           <div className="pg-facts-grid stagger-list">
             {[
-              ['Type', pg.accommodation_type || 'PG / Hostel'],
-              ['Rent & fees', isValidFeeText(pg.rent_display) ? pg.rent_display : 'Ask for fees'],
-              ['AC / Cooling', pg.ac_availability || 'Not specified'],
-              ['Room sharing', pg.room_sharing?.length ? pg.room_sharing.join(', ') : 'Not specified'],
-              ['Building & scale', pg.building_and_scale?.length ? pg.building_and_scale.join(' · ') : 'Not stated online'],
-              ['Food & mess', pg.food_and_meals?.length ? pg.food_and_meals.join(', ') : 'Not published online'],
-            ].map(([label, val], idx) => (
+              ['Type', pg.accommodation_type || 'PG / Hostel', ''],
+              ['Rent & fees', isValidFeeText(pg.rent_display) ? pg.rent_display! : 'Ask for fees', pg.rent_source_label || ''],
+              ['AC / Cooling', pg.ac_availability || 'Not specified', ''],
+              ['Room sharing', pg.room_sharing?.length ? pg.room_sharing.join(', ') : 'Not specified', ''],
+              ['Building & scale', pg.building_and_scale?.length ? pg.building_and_scale.join(' · ') : 'Not stated online', ''],
+              ['Food & mess', pg.food_and_meals?.length ? pg.food_and_meals.join(', ') : 'Not published online', ''],
+            ].map(([label, val, sourceBadge], idx) => (
               <div className="pg-fact stagger-item" key={label} style={{ '--sibling-index': idx + 1 } as CSSProperties}>
                 <small>{label}</small>
                 <strong>{val}</strong>
+                {sourceBadge && <span className="source-attribution-chip">{sourceBadge}</span>}
               </div>
             ))}
           </div>
@@ -1125,10 +1249,10 @@ export function AnalysisBreakdown({
 
           {pg.field_sources && pg.field_sources.length > 0 && (
             <div className="citation-strip">
-              <small>Detail sources:</small>
+              <small>Verified detail sources:</small>
               {pg.field_sources.map((f) => (
                 <a key={f.source_url + f.label} className="text-link" href={f.source_url} target="_blank" rel="noreferrer">
-                  {f.site_name || f.label} <ArrowUpRight size={13} />
+                  {f.label} · {f.site_name || f.source_kind || 'Source'} <ArrowUpRight size={13} />
                 </a>
               ))}
             </div>
@@ -1136,9 +1260,17 @@ export function AnalysisBreakdown({
         </section>
       )}
 
-      {studentQuotes.length > 0 && (
+      {(studentQuotes.length > 0 || redditConsensus) && (
         <section className="analysis-section reveal-card">
           <h3>What students say on Reddit ({studentQuotes.length})</h3>
+          {redditConsensus && (
+            <div className="summary-box" style={{ marginBottom: '0.75rem' }}>
+              <strong>Reddit student takeaway (not official site)</strong>
+              <p>
+                <SentenceTypewriter text={redditConsensus} paused={paused} intervalMs={460} />
+              </p>
+            </div>
+          )}
           <div className="student-quotes-grid stagger-list">
             {studentQuotes.slice(0, 4).map((q, idx) => (
               <blockquote
@@ -1193,6 +1325,7 @@ export function AnalysisBreakdown({
                 <p>
                   <SentenceTypewriter text={item.note} paused={paused} intervalMs={500} />
                 </p>
+                {item.checked_sites && <small className="source-domain">{item.checked_sites}</small>}
                 {item.documents.map((d) => (
                   <a key={d.document_url} className="text-link" href={d.document_url} target="_blank" rel="noreferrer">
                     PDF: {d.document_type} <ArrowUpRight size={13} />
@@ -1584,7 +1717,14 @@ export function ScanReportPage({
           {tab === 'Overview' && (
             <div className="detail-columns">
               <div>
-                <AnalysisBreakdown analysis={scan.analysis} paused={paused} />
+                <AnalysisBreakdown
+                  analysis={scan.analysis}
+                  paused={paused}
+                  name={displayName}
+                  locality={scan.search_locality}
+                  city={scan.search_city}
+                  googleMapsUrl={scan.google_maps_url}
+                />
               </div>
               <aside className="evidence-card">
                 <div className="evidence-icon">

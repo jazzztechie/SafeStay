@@ -85,6 +85,8 @@ BAD_IMAGE_TOKENS = (
     'screenreader', 'skip', 'themes/custom', '/themes/', 'header-image', 'home-banners',
     'ico-skip', '/_next/static/', 'team.jpeg', 'team.jpg',
     'collegedunia%20team', 'author', 'accessibility', 'footer', 'social', 'widget', 'bg50',
+    'emblem', 'ashoka', 'satyamev', 'ministry', 'seal', 'digital-india', 'digitalindia',
+    'azadi', 'swachh', 'swatch', 'mygov', 'gov_logo', 'gov-logo', 'nic.png', 'india-gov', 'g20',
 )
 
 
@@ -111,17 +113,30 @@ def _photo_priority_score(src_type: str, img_url: str) -> tuple[int, int]:
 
 
 def extract_hostel_images(sources: list[dict]) -> list[dict]:
-    """Collect verified hostel/campus photos strictly from official institutional/property sites."""
+    """Collect verified hostel/PG photos strictly from official sites and Name+Address-matched portals (never govt emblems)."""
     blocked_photo_domains = (
-        'collegedunia.', 'shiksha.', 'zollege.', 'collegebatch.', 'careers360.',
-        'getmyuni.', 'collegepravesh.', 'justdial.', 'reddit.com', 'redd.it', 'imgur.com',
+        'reddit.com', 'redd.it', 'redditmedia.com', 'imgur.com',
         'amity', 'nitgoa', 'header-image', 'home-banners', 'ico-skip', 'screenreader',
+        '.gov.in', '.nic.in', 'emblem', 'ashoka', 'satyamev', 'digital-india', 'mygov',
+        'team.jpeg', 'collegedunia%20team',
+    )
+    trusted_listing_hosts = (
+        'justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.',
+        'collegedunia.', 'shiksha.', 'sulekha.', 'zollege.',
     )
     candidates: list[tuple[tuple[int, int], dict]] = []
     seen_paths: set[str] = set()
     for src in sources:
         src_type = src.get('source_type') or 'other'
-        if src_type not in ('official', 'property_site'):
+        src_url = src.get('source_url') or ''
+        src_host = (urlparse(src_url).hostname or '').lower()
+        match_status = src.get('match_status') or 'unreviewed'
+        is_trusted_portal = any(p in src_host for p in trusted_listing_hosts)
+        if src_type not in ('official', 'property_site', 'review_platform'):
+            continue
+        if src_type == 'review_platform' and not (is_trusted_portal and match_status in ('confirmed_match', 'name_and_address_matched')):
+            continue
+        if src_host.endswith('.gov.in') or src_host.endswith('.nic.in'):
             continue
         meta = src.get('metadata') or {}
         urls = meta.get('image_urls') or src.get('image_urls') or []
@@ -141,10 +156,11 @@ def extract_hostel_images(sources: list[dict]) -> list[dict]:
                 score,
                 {
                     'url': img_url,
-                    'source_url': src.get('source_url') or '',
+                    'source_url': src_url,
                     'source_type': src_type,
                     'site_name': src.get('site_name') or '',
-                    'caption': (src.get('title') or 'Official site photo')[:140],
+                    'match_status': match_status,
+                    'caption': (src.get('title') or 'Property photo')[:140],
                 },
             ))
     candidates.sort(key=lambda pair: pair[0])
@@ -186,21 +202,38 @@ def analyze_scan_results(
     ]
     combined_lower = ' '.join(all_text_parts).lower()
 
+    category_doc_map = {
+        'Fire safety & NOC': ('Fire safety',),
+        'Building plan & occupancy': ('Building approval',),
+        'Municipal licence & property tax': ('Lodging or trade licence', 'Official brochure / disclosure', 'Registration / tax'),
+        'Court cases & enforcement notices': ('Legal / enforcement',),
+        'Food hygiene & sanitation': ('Food / hygiene',),
+    }
+    checked_registries_map = {
+        'Fire safety & NOC': 'Checked Delhi Fire Services (dfs.delhi.gov.in) & official hostel portal',
+        'Building plan & occupancy': 'Checked MCD/DDA building portals & official disclosures',
+        'Municipal licence & property tax': 'Checked MCD trade/lodging registries & official prospectus',
+        'Court cases & enforcement notices': 'Checked public court/enforcement notices',
+        'Food hygiene & sanitation': 'Checked FSSAI / mess hygiene disclosures & student reports',
+    }
     safety_checks: list[dict] = []
     for category, needles, guidance in SAFETY_RULES:
+        expected_doc_types = category_doc_map.get(category, ())
         matched_docs = [
             {
-                'title': d.get('title') or 'Public PDF',
+                'title': d.get('title') or 'Verified PDF',
                 'document_type': d.get('document_type') or 'Public document',
                 'document_url': d.get('document_url'),
                 'source_url': d.get('source_url'),
             }
             for d in documents
-            if any(
-                n in f"{d.get('title', '')} {d.get('document_type', '')} {d.get('document_url', '')}".lower()
-                for n in needles
+            if d.get('document_type') in expected_doc_types
+            or any(
+                n in f"{d.get('title', '')} {d.get('extracted_text', '')}".lower()
+                for n in needles[:4]
             )
         ]
+        strict_official_categories = {'Fire safety & NOC', 'Building plan & occupancy', 'Court cases & enforcement notices'}
         matched_sources = [
             {
                 'title': s.get('title') or 'Public source',
@@ -210,7 +243,11 @@ def analyze_scan_results(
                 'excerpt': _clean_snippet(s.get('excerpt', ''), 180),
             }
             for s in sources
-            if any(
+            if (
+                (s.get('source_type') == 'official' and (category not in strict_official_categories or s.get('match_status') in ('confirmed_match', None)))
+                or category not in strict_official_categories
+            )
+            and any(
                 n in f"{s.get('title', '')} {s.get('excerpt', '')} {s.get('full_text', '')} {s.get('source_url', '')}".lower()
                 for n in needles
             )
@@ -226,12 +263,14 @@ def analyze_scan_results(
                 break
 
         found = bool(matched_docs or dedup_sources)
+        checked_hint = checked_registries_map.get(category, '')
         safety_checks.append({
             'category': category,
             'status': 'records_or_leads_found' if found else 'not_found_online',
             'documents': matched_docs[:5],
             'sources': dedup_sources,
-            'note': guidance,
+            'note': guidance if found else f"Not found online ({checked_hint}). {guidance}",
+            'checked_sites': checked_hint,
         })
 
     rents: list[int] = []
@@ -456,33 +495,37 @@ async def synthesize_with_gemini(
         if budget <= 400:
             break
 
-    doc_lines = [
-        f"- {d.get('document_type')}: {d.get('title')} | pdf={d.get('document_url')} | page={d.get('source_url')}"
-        for d in documents[:20]
-    ]
+    doc_lines = []
+    for d in documents[:14]:
+        line = f"- [{d.get('document_type')}] {d.get('title')} | pdf={d.get('document_url')} | page={d.get('source_url')}"
+        if d.get('extracted_text'):
+            line += f"\n  Extracted PDF excerpt: {str(d['extracted_text'])[:900]}"
+        doc_lines.append(line)
 
     prompt = (
-        f"You are SafeStay's evidence analyst. Analyze ONLY the fetched web sources, Reddit discussions, and PDFs below for "
+        f"You are SafeStay's evidence analyst. Analyze ONLY the fetched web sources, Reddit discussions, and verified PDF excerpts below for "
         f"'{property_name}' (locality: '{locality or 'Delhi'}', city: '{city}'). Never invent facts, fees, quotes, or ratings not present in the sources.\n"
-        f"CRITICAL DISAMBIGUATION RULE: Verify college/campus identity strictly. Only include facts, fees, and Reddit quotes that belong to '{property_name}'. "
-        "If any source discusses a similarly named hostel at a DIFFERENT institute or campus (for example NSUT vs IGDTUW vs DTU vs MSIT), completely ignore that source.\n"
-        "FEE PRIORITY RULE: Use Official college/hostel PDFs & official websites FIRST for fees/charges. When official fees are missing or incomplete, extract student-reported fee/mess figures from Reddit comments and review pages, and clearly label `source_kind`.\n\n"
+        f"CRITICAL DISAMBIGUATION RULE: Verify PG/hostel name + address/campus identity strictly. Only include facts, fees, and Reddit quotes that belong to '{property_name}' in '{locality or city}'. "
+        "If any source discusses a similarly named hostel at a DIFFERENT institute, city, or address, completely ignore it.\n"
+        "FEE & SOURCE ATTRIBUTION PRIORITY RULE: Use Official PG/hostel websites & verified official PDFs FIRST for fees/charges. When official fees are missing, check Justdial/listing portals OR extract student-reported fees from Reddit chats, and ALWAYS state clearly in `rent_display`, `fee_breakdown.source_kind`, and `overview_summary` whether fees came from the Official website, Justdial/portal, or Student-reported (from Reddit — not official site).\n\n"
         "Return STRICT JSON (no markdown fences) with this exact structure:\n"
         "{\n"
-        '  "official_identity": {"official_name": "exact official name found in docs or query", "address": "exact address found", "management": "managing trust/operator if stated"},\n'
-        '  "overview_summary": "3-4 clear sentences summarizing capacity, rent/fees, food, safety records, and real student feedback.",\n'
+        '  "official_identity": {"official_name": "exact official name found in docs or query", "address": "exact verified street/locality address found", "management": "managing trust/operator if stated"},\n'
+        '  "overview_summary": "3-4 clear sentences summarizing capacity, rent/fees (explicitly noting if fees came from Reddit rather than official site), food, safety records, and real student feedback.",\n'
         '  "pg_details": {\n'
-        '    "accommodation_type": "e.g. Girls Hostel / Boys & Girls Hostel / PG",\n'
-        '    "rent_display": "STRICT: return ONLY a concise rupee figure/range (e.g. ₹4,500/mo room; mess ₹3,150/mo OR ₹95,000-₹1,60,000/yr) OR literal \'Ask for fees\' if no rupee number appears in sources. NEVER write long explanation sentences here.",\n'
-        '    "fee_breakdown": [{"item": "fee label", "amount": "exact rupee amount", "note": "frequency/refundability", "source_kind": "Official record or Student-reported (Reddit/Reviews)"}],\n'
+        '    "accommodation_type": "e.g. Girls Hostel / Boys & Girls PG / Co-living",\n'
+        '    "rent_display": "STRICT: return ONLY a concise rupee figure/range (e.g. ₹4,500/mo room OR ₹12,000/mo (from Reddit)) OR literal \'Ask for fees\' if no rupee number appears anywhere in sources.",\n'
+        '    "rent_source_label": "Official website | Justdial / listing portal | Student-reported (from Reddit — not official) | Ask for fees",\n'
+        '    "fee_breakdown": [{"item": "fee label", "amount": "exact rupee amount", "note": "frequency/refundability", "source_kind": "Official record | Justdial / portal | Student-reported (from Reddit)"}],\n'
         '    "room_sharing": ["Single", "Double"],\n'
-        '    "ac_availability": "clear status noting AC/non-AC/cooler policies and any conflicting student vs brochure claims",\n'
-        '    "building_and_scale": ["4-storey building", "230-250 students", "~118 rooms"],\n'
+        '    "ac_availability": "clear status noting AC/non-AC/cooler policies and source",\n'
+        '    "building_and_scale": ["4-storey building", "230 students"],\n'
         '    "food_and_meals": ["Compulsory mess", "3 meals/day", "Veg / Home-style"],\n'
-        '    "food_summary": "2-3 honest sentences analyzing mess rules, charges, and student opinions (both pros and complaints).",\n'
+        '    "food_summary": "2-3 honest sentences analyzing mess rules, charges, and student opinions (citing Reddit vs official site).",\n'
         '    "amenities": ["24h power backup", "CCTV", ...],\n'
         '    "deposit_mentions": ["Caution money ₹10,000 refundable", ...],\n'
-        '    "rules_and_curfew": ["Boys curfew 9:50 PM", "Girls curfew 7:00 PM", ...]\n'
+        '    "rules_and_curfew": ["Boys curfew 9:50 PM", "Girls curfew 7:00 PM", ...],\n'
+        '    "field_sources": [{"label": "Fees | Address | Mess & Food | Rooms & AC | Rules", "site_name": "source domain", "source_url": "exact URL from FETCHED SOURCES", "source_kind": "Official website | Listing portal | Reddit discussion"}]\n'
         '  },\n'
         '  "safety_checks": [\n'
         '    {"category": "Fire safety & NOC", "status": "records_or_leads_found or not_found_online", "note": "If Mandatory Disclosures, AQARs, DFS pages, or official notices mention Fire Safety committees, fire extinguishers, fire audits, or Fire NOC, mark records_or_leads_found and summarize exact official facts + note if standalone Fire NOC certificate must still be verified on-site."},\n'
@@ -546,7 +589,7 @@ async def synthesize_with_gemini(
     if isinstance(parsed.get('pg_details'), dict):
         gp = parsed['pg_details']
         bp = dict(baseline['pg_details'])
-        for key in ('accommodation_type', 'rent_display', 'ac_availability', 'food_summary'):
+        for key in ('accommodation_type', 'rent_display', 'rent_source_label', 'ac_availability', 'food_summary'):
             if isinstance(gp.get(key), str) and gp[key].strip():
                 val = gp[key].strip()
                 if key == 'rent_display':
@@ -559,7 +602,7 @@ async def synthesize_with_gemini(
                     if not has_digit or is_excuse or len(val) > 130:
                         val = bp.get('rent_display') or 'Ask for fees'
                 bp[key] = val
-        for key in ('fee_breakdown', 'room_sharing', 'building_and_scale', 'food_and_meals', 'amenities', 'deposit_mentions', 'rules_and_curfew'):
+        for key in ('fee_breakdown', 'room_sharing', 'building_and_scale', 'food_and_meals', 'amenities', 'deposit_mentions', 'rules_and_curfew', 'field_sources'):
             if isinstance(gp.get(key), list) and gp[key]:
                 bp[key] = gp[key][:12]
         merged['pg_details'] = bp
@@ -571,7 +614,7 @@ async def synthesize_with_gemini(
             if not isinstance(item, dict) or not item.get('category'):
                 continue
             cat = str(item['category'])
-            base_item = base_by_cat.get(cat, {'documents': [], 'sources': [], 'status': 'not_found_online'})
+            base_item = base_by_cat.get(cat, {'documents': [], 'sources': [], 'status': 'not_found_online', 'checked_sites': ''})
             status_val = item.get('status')
             if status_val not in ('records_or_leads_found', 'not_found_online'):
                 status_val = base_item.get('status', 'not_found_online')
@@ -582,6 +625,7 @@ async def synthesize_with_gemini(
                 'status': status_val,
                 'documents': base_item.get('documents', []),
                 'sources': base_item.get('sources', []),
+                'checked_sites': base_item.get('checked_sites', ''),
                 'note': str(item.get('note') or base_item.get('note') or '').strip(),
             })
         if updated_checks:

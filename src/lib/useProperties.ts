@@ -4,11 +4,11 @@ import { isSupabaseConfigured, supabase } from './supabase'
 
 const BLOCKED_COVER_SUBSTRINGS = [
   'reddit.com', 'redd.it', 'redditmedia.com', 'imgur.com',
-  'collegedunia.', 'shiksha.', 'zollege.', 'collegebatch.', 'careers360.',
-  'getmyuni.', 'collegepravesh.', 'sarvgyan.', 'jagranjosh.', 'vidyavision.',
-  'universitykart.', 'admissionindia.', 'justdial.', 'sulekha.', 'magicbricks.',
-  '99acres.', 'housing.com', 'nobroker.', 'amity', 'nitgoa', 'ico-skip',
-  'screenreader', 'team.jpeg', 'bg50', 'header-image', 'home-banners', '/themes/',
+  'amity', 'nitgoa', 'ico-skip', 'screenreader', 'team.jpeg', 'bg50',
+  'header-image', 'home-banners', '/themes/',
+  '.gov.in', '.nic.in', 'emblem', 'ashoka', 'satyamev', 'ministry', 'seal',
+  'digital-india', 'digitalindia', 'azadi', 'swachh', 'swatch', 'mygov',
+  'gov_logo', 'gov-logo', 'nic.png', 'india-gov', 'g20',
 ]
 
 export function isValidFeeText(raw?: string | null): boolean {
@@ -34,15 +34,20 @@ export function formatShortFee(raw?: string | null): string {
   return first.length > 48 ? first.slice(0, 46).trimEnd() + '…' : first
 }
 
-function isAllowedCoverUrl(img: { url?: string; source_type?: string }, collegeHint = ''): boolean {
+function isAllowedCoverUrl(img: { url?: string; source_type?: string; match_status?: string; site_name?: string }, collegeHint = ''): boolean {
   const url = (img.url || '').trim()
   if (!url.startsWith('https://')) return false
   const srcType = (img.source_type || '').toLowerCase()
-  if (srcType !== 'official' && srcType !== 'property_site') return false
   const lower = url.toLowerCase()
   if (BLOCKED_COVER_SUBSTRINGS.some((tok) => lower.includes(tok))) return false
   if (collegeHint.toLowerCase().includes('igdtuw') && lower.includes('aud.delhi.gov.in')) return false
-  return true
+  if (srcType === 'official' || srcType === 'property_site') return true
+  if (srcType === 'review_platform') {
+    const trusted = ['justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.', 'collegedunia.', 'shiksha.']
+    const siteLower = `${img.site_name || ''} ${lower}`.toLowerCase()
+    return (img.match_status === 'confirmed_match' || img.match_status === 'name_and_address_matched') && trusted.some((t) => siteLower.includes(t))
+  }
+  return false
 }
 
 function firstOfficialImageFromAnalysis(analysis: any, collegeHint = ''): string {
