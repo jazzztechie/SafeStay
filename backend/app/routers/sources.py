@@ -622,7 +622,7 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                 'analysis': stage1_analysis,
             }).eq('id', scan_id).execute()
 
-            # Stage 2 (~12-18s): Balanced fetch across hostel fee notices/bulletins, safety disclosures, official gallery pages, reviews & Reddit.
+            # Stage 2 (~8-14s): Balanced fetch across official pages, fee/disclosure PDFs, reviews & Reddit in parallel chunks.
             target_insts = _detect_target_institutes(name, locality)
             buckets: dict[str, list[str]] = {'official': [], 'property_site': [], 'review_platform': [], 'reddit': [], 'other': []}
             for url, entry in entries.items():
@@ -632,61 +632,94 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                 e = entries[u]
                 return f"{u} {e.get('title', '')} {e.get('excerpt', '')}".lower()
 
+            legacy_skip = ('ece.php', 'mechanical.php', 'itservices.php', 'tenders.php', 'rti.php', 'option=com_content', 'managementdept.php')
+            official_clean = [u for u in buckets['official'] if not any(tok in u.lower() for tok in legacy_skip)] or buckets['official']
+
             fee_official = [
-                u for u in buckets['official']
+                u for u in official_clean
                 if any(k in _blob(u) for k in ('fee', 'fees', 'charge', 'bulletin', 'hostel', 'allotment', 'kaveri', 'krishna', 'pratap', 'mahendra'))
             ]
             fee_official.sort(key=lambda u: (0 if any(k in _blob(u) for k in ('fee', 'bulletin', 'charges', 'annual-fee')) else 1, 0 if any(k in u.lower() for k in OFFICIAL_DOMAINS.get(next(iter(target_insts), ''), ())) else 1))
 
             safety_official = [
-                u for u in buckets['official']
+                u for u in official_clean
                 if any(k in _blob(u) for k in ('mandatory', 'disclosure', 'fire', 'building', 'dfs.delhi', 'aqar', 'sanctioned', 'noc'))
             ]
             html_official = [
-                u for u in buckets['official']
-                if not _looks_like_pdf(u) and any(k in _blob(u) for k in ('hostel', 'studentlife', 'campus', 'gallery', 'infra', 'raja-mahendra'))
+                u for u in official_clean
+                if not _looks_like_pdf(u) and any(k in _blob(u) for k in ('hostel', 'campus', 'gallery', 'infra', 'raja-mahendra', 'welcome', 'igdtuw', 'msijanakpuri'))
             ]
-            html_official.sort(key=lambda u: 0 if any(k in u.lower() for k in ('hostel', 'pratap', 'kaveri', 'studentlife', 'gallery')) else 1)
+            html_official.sort(key=lambda u: 0 if any(k in u.lower() for k in ('hostel', 'pratap', 'kaveri', 'gallery')) else 1)
 
             buckets['property_site'].sort(key=lambda u: 0 if any(k in _blob(u) for k in ('hostel', 'fee', 'facility', 'campus')) else 1)
             buckets['reddit'].sort(key=lambda u: 0 if any(k in _blob(u) for k in ('fee', 'fees', 'mess', 'review', 'kaveri', 'pratap')) else 1)
 
             fetch_urls: list[str] = []
-            for u in html_official[:2] + fee_official[:2] + safety_official[:2] + buckets['official'][:2] + buckets['property_site'][:1] + buckets['review_platform'][:1] + buckets['reddit'][:3]:
+            for u in html_official[:2] + fee_official[:2] + safety_official[:2] + official_clean[:2] + buckets['property_site'][:1] + buckets['review_platform'][:1] + buckets['reddit'][:3]:
                 if len(fetch_urls) >= MAX_FETCH_URLS:
                     break
                 if u not in fetch_urls:
                     fetch_urls.append(u)
-            for b in (buckets['reddit'], buckets['official'], buckets['review_platform'], buckets['property_site'], buckets['other']):
+            for b in (buckets['reddit'], official_clean, buckets['review_platform'], buckets['property_site'], buckets['other']):
                 for u in b:
                     if len(fetch_urls) >= MAX_FETCH_URLS:
                         break
                     if u not in fetch_urls:
                         fetch_urls.append(u)
 
-            fetch_results: list[dict] = []
-            if fetch_urls:
+            # Ensure the institute's primary official portal is included if no official photo page is in fetch_urls yet
+            extra_photo_probe_urls: list[str] = []
+            for inst in sorted(target_insts):
+                doms = OFFICIAL_DOMAINS.get(inst, ())
+                if doms:
+                    root_url = f'https://www.{doms[0]}' if not doms[0].startswith('www.') else f'https://{doms[0]}'
+                    if root_url not in entries and root_url not in extra_photo_probe_urls:
+                        extra_photo_probe_urls.append(root_url)
+                        entries[root_url] = {
+                            'url': root_url,
+                            'title': f'{inst.upper()} Official Portal',
+                            'excerpt': f'Official website of {inst.upper()}.',
+                            'full_text': '',
+                            'site_name': doms[0],
+                            'source_type': 'official',
+                            'search_query': 'official portal',
+                            'pdf_url': None,
+                            'retrieved_at': datetime.now(timezone.utc).isoformat(),
+                            'image_urls': [],
+                        }
+                        break
+
+            async def _fetch_chunk(chunk_urls: list[str]) -> list[dict]:
+                nonlocal failures
+                if not chunk_urls:
+                    return []
                 try:
                     response = await client.post(
                         TINYFISH_FETCH,
                         headers={'X-API-Key': settings.tinyfish_api_key},
                         json={
-                            'urls': fetch_urls,
+                            'urls': chunk_urls,
                             'format': 'markdown',
                             'links': True,
                             'image_links': True,
                             'purpose': 'Extract PG/hostel fees, fire safety, building plan, food quality, rules, official PDFs, and official hostel images.',
-                            'per_url_timeout_ms': 9500,
+                            'per_url_timeout_ms': 8500,
                             'ttl': 0,
                         },
-                        timeout=30.0,
+                        timeout=22.0,
                     )
                     response.raise_for_status()
-                    fetch_body = response.json()
-                    fetch_results = fetch_body.get('results') or []
-                    failures += len(fetch_body.get('errors') or [])
+                    body = response.json()
+                    failures += len(body.get('errors') or [])
+                    return body.get('results') or []
                 except httpx.HTTPError:
-                    failures += len(fetch_urls)
+                    failures += len(chunk_urls)
+                    return []
+
+            all_to_fetch = (fetch_urls + extra_photo_probe_urls)[:12]
+            chunks = [all_to_fetch[i:i + 3] for i in range(0, len(all_to_fetch), 3)]
+            chunk_batches = await asyncio.gather(*(_fetch_chunk(c) for c in chunks))
+            fetch_results: list[dict] = [item for batch in chunk_batches for item in batch]
 
             extra_docs: list[dict] = []
             for fetched in fetch_results:
