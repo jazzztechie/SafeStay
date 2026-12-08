@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     supabase_anon_key: str = ''
     supabase_service_role_key: str = ''
     frontend_origin: str = 'http://localhost:5173'
+    frontend_origin_regex: str = ''
     reddit_client_id: str = ''
     reddit_client_secret: str = ''
     reddit_user_agent: str = 'SafeStay/0.1'
