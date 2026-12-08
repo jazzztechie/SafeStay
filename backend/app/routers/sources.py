@@ -16,11 +16,13 @@ from app.services.gov_compliance import run_gov_compliance_checks
 from app.services.pdf_verifier import is_junk_pdf_candidate, verify_candidate_pdfs
 from app.services.scan_analyzer import (
     analyze_scan_results,
+    audit_and_plan_gap_fill,
     is_useful_photo_url,
+    reconcile_audit_with_gemini,
     synthesize_with_gemini,
 )
 from app.services.web_research import (
-    ddg_search,
+    ddg_search_async,
     direct_fetch_pages,
     hop1_entity_planner,
     reddit_json_search,
@@ -549,6 +551,7 @@ def _sanitize_analysis(analysis: dict | None, name: str, locality: str) -> dict:
                 str(img.get('source_type') or 'other'),
                 target_insts,
                 name,
+                str(img.get('match_status') or 'unreviewed'),
             )
         ]
     return cleaned
@@ -677,7 +680,7 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                 if settings.tinyfish_api_key
                 else []
             )
-            ddg_coros = [asyncio.to_thread(ddg_search, q, 8) for q, _ in ddg_queries]
+            ddg_coros = [ddg_search_async(q, 8, 10.0) for q, _ in ddg_queries]
             reddit_coro = reddit_json_search(client, f'"{name}" {locality or city} PG hostel')
 
             hop1_batches = await asyncio.gather(*tf_coros, *ddg_coros, reddit_coro, return_exceptions=True)
@@ -786,6 +789,9 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
             )
             buckets['property_site'].sort(key=lambda u: 0 if any(k in _blob(u) for k in ('hostel', 'fee', 'facility', 'campus', 'kamla', 'delhi')) else 1)
 
+            # Always reserve up to 3 slots for Reddit threads so real student comments are fetched in Hop 2
+            reddit_reserved = [u for u in buckets['reddit'] if u in entries][:3]
+            non_reddit_limit = max(6, MAX_FETCH_URLS - len(reddit_reserved))
             fetch_urls: list[str] = []
             for u in (
                 (plan.get('urls_to_fetch') or [])
@@ -795,18 +801,20 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                 + safety_official[:2]
                 + buckets['review_platform'][:5]
                 + buckets['property_site'][:2]
-                + buckets['reddit'][:3]
             ):
-                if len(fetch_urls) >= MAX_FETCH_URLS:
+                if len(fetch_urls) >= non_reddit_limit:
                     break
-                if u and u in entries and 'justdial.com' not in u.lower() and u not in fetch_urls:
+                if u and u in entries and 'justdial.com' not in u.lower() and 'reddit.com' not in u.lower() and u not in fetch_urls:
                     fetch_urls.append(u)
-            for b in (buckets['review_platform'], official_clean, buckets['property_site'], buckets['reddit'], buckets['other']):
+            for b in (buckets['review_platform'], official_clean, buckets['property_site'], buckets['other']):
                 for u in b:
-                    if len(fetch_urls) >= MAX_FETCH_URLS:
+                    if len(fetch_urls) >= non_reddit_limit:
                         break
                     if 'justdial.com' not in u.lower() and u not in fetch_urls:
                         fetch_urls.append(u)
+            for u in reddit_reserved:
+                if u not in fetch_urls:
+                    fetch_urls.append(u)
 
             extra_photo_probe_urls: list[str] = []
             for inst in sorted(target_insts):
@@ -840,7 +848,7 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
             all_to_fetch = (fetch_urls + extra_photo_probe_urls)[:12]
             direct_task = direct_fetch_pages(all_to_fetch)
             gov_task = run_gov_compliance_checks(canon_name, exact_address, locality, city)
-            hop2_search_tasks = [asyncio.to_thread(ddg_search, q, 5) for q, _ in hop2_qs]
+            hop2_search_tasks = [ddg_search_async(q, 5, 9.0) for q, _ in hop2_qs]
 
             hop2_out = await asyncio.gather(direct_task, gov_task, *hop2_search_tasks, return_exceptions=True)
             direct_pages = hop2_out[0] if isinstance(hop2_out[0], dict) else {}
@@ -1103,6 +1111,85 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
             final_analysis = await synthesize_with_gemini(
                 canon_name, locality, city, enriched_sources, all_docs, gmaps_resolved, baseline,
             )
+
+            # HOP 4 (~4-7s): Gemini Self-Audit (validity + missing-info check) & targeted Reddit thread comment gap-fill
+            audit_plan = await audit_and_plan_gap_fill(canon_name, locality, city, final_analysis, enriched_sources)
+            has_quotes = bool(((final_analysis.get('reddit_summary') or {}).get('student_quotes')) or [])
+            needs_reddit_gap_fill = bool(
+                audit_plan.get('issues_found')
+                or audit_plan.get('missing_fields')
+                or not has_quotes
+            )
+            if needs_reddit_gap_fill:
+                extra_red_queries = [q for q in (audit_plan.get('reddit_queries') or []) if 'reddit' in q.lower()][:2]
+                if extra_red_queries:
+                    red_search_batches = await asyncio.gather(
+                        *(ddg_search_async(rq, 6, 9.0) for rq in extra_red_queries),
+                        reddit_json_search(client, f'{canon_name} {locality or city} fees mess review'),
+                        return_exceptions=True,
+                    )
+                    for rb in red_search_batches:
+                        if isinstance(rb, list):
+                            for nu in _ingest_search_items(entries, 'audit_reddit_gap_fill', 'reddit', rb, exact_address):
+                                try:
+                                    saved = db.table('property_sources').insert({
+                                        'property_id': property_id,
+                                        'scan_id': scan_id,
+                                        'source_type': entries[nu]['source_type'],
+                                        'site_name': entries[nu]['site_name'],
+                                        'title': entries[nu]['title'],
+                                        'source_url': nu,
+                                        'excerpt': entries[nu]['excerpt'],
+                                        'search_query': 'audit_reddit_gap_fill',
+                                        'match_status': entries[nu].get('match_status') or 'possible_match',
+                                        'retrieved_at': entries[nu]['retrieved_at'],
+                                        'metadata': {'fetched': False, 'image_urls': []},
+                                    }).execute().data
+                                    if saved:
+                                        source_for_url[nu] = saved[0]['id']
+                                except Exception:
+                                    pass
+
+                # Fetch actual comment threads via TinyFish Fetch for any unfetched Reddit threads (up to 3)
+                unfetched_reddit = [
+                    u for u, e in entries.items()
+                    if e.get('source_type') == 'reddit' and not e.get('full_text')
+                ][:3]
+                if unfetched_reddit and settings.tinyfish_api_key:
+                    red_fetched = await _fetch_chunk(unfetched_reddit)
+                    for rf in red_fetched:
+                        rurl = _safe_http_url(rf.get('url'))
+                        rtxt = str(rf.get('text') or '').strip()
+                        if rurl and rurl in entries and rtxt:
+                            entries[rurl]['full_text'] = rtxt[:8000]
+                            entries[rurl]['excerpt'] = rtxt[:1200]
+                            if source_for_url.get(rurl):
+                                try:
+                                    db.table('property_sources').update({
+                                        'excerpt': entries[rurl]['excerpt'],
+                                        'metadata': {'fetched': True, 'image_urls': []},
+                                    }).eq('id', source_for_url[rurl]).execute()
+                                except Exception:
+                                    pass
+
+            all_sources_for_audit = [
+                {
+                    'source_type': item['source_type'],
+                    'site_name': item['site_name'],
+                    'title': item['title'],
+                    'source_url': item['url'],
+                    'excerpt': item['excerpt'],
+                    'full_text': item.get('full_text', ''),
+                    'match_status': item.get('match_status') or 'unreviewed',
+                    'retrieved_at': item['retrieved_at'],
+                }
+                for item in entries.values()
+            ]
+            final_analysis = await reconcile_audit_with_gemini(
+                canon_name, locality, city, final_analysis, all_sources_for_audit, audit_plan,
+            )
+            final_analysis = _sanitize_analysis(final_analysis, canon_name, locality)
+
             final_analysis['govt_verification'] = {
                 'mcd_check': gov_res.get('mcd_check') or {},
                 'dfs_check': gov_res.get('dfs_check') or {},

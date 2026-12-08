@@ -140,6 +140,12 @@ export type ScanAnalysis = {
   }
   hostel_images?: HostelImage[]
   data_gaps?: string[]
+  audit_review?: {
+    verified_valid?: boolean
+    issues_caught?: string[]
+    gaps_filled_from_reddit?: string[]
+    summary?: string
+  }
 }
 
 export type PublicScan = {
@@ -1342,6 +1348,30 @@ export function AnalysisBreakdown({
                 ))}
               </article>
             ))}
+          </div>
+        </section>
+      )}
+
+      {analysis?.audit_review?.summary && (
+        <section className="analysis-section reveal-card">
+          <h3>AI validity audit &amp; Reddit gap-fill</h3>
+          <div className="summary-box">
+            <strong>{analysis.audit_review.verified_valid !== false ? 'Validated against fetched sources' : 'Anomalies flagged & corrected'}</strong>
+            <p>{analysis.audit_review.summary}</p>
+            {analysis.audit_review.gaps_filled_from_reddit && analysis.audit_review.gaps_filled_from_reddit.length > 0 && (
+              <ul className="gaps-list" style={{ marginTop: '0.5rem' }}>
+                {analysis.audit_review.gaps_filled_from_reddit.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            )}
+            {analysis.audit_review.issues_caught && analysis.audit_review.issues_caught.length > 0 && (
+              <ul className="gaps-list" style={{ marginTop: '0.4rem' }}>
+                {analysis.audit_review.issues_caught.map((issue) => (
+                  <li key={issue}>Audit note: {issue}</li>
+                ))}
+              </ul>
+            )}
           </div>
         </section>
       )}

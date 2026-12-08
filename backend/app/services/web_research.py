@@ -12,7 +12,7 @@ from ddgs import DDGS
 
 from app.config import get_settings
 
-BOT_BLOCKED_DIRECT_HOSTS = ('justdial.com',)
+BOT_BLOCKED_DIRECT_HOSTS = ('justdial.com', 'reddit.com')
 
 BAD_PHOTO_TOKENS = (
     'logo', 'icon', 'avatar', 'sprite', '.svg', '.gif', 'emblem', 'ashoka',
@@ -45,7 +45,7 @@ def _is_clean_http_url(url: str) -> bool:
 def ddg_search(query: str, max_results: int = 8) -> list[dict]:
     """Free DuckDuckGo search wrapper filtering ad redirects and relative links."""
     try:
-        with DDGS() as d:
+        with DDGS(timeout=8) as d:
             rows = list(d.text(query, region='in-en', max_results=max_results))
         out: list[dict] = []
         for r in rows:
@@ -59,6 +59,14 @@ def ddg_search(query: str, max_results: int = 8) -> list[dict]:
                 'site_name': urlparse(u).hostname or '',
             })
         return out
+    except Exception:
+        return []
+
+
+async def ddg_search_async(query: str, max_results: int = 8, timeout_sec: float = 10.0) -> list[dict]:
+    """Run ddg_search in a thread with a strict asyncio wall-clock timeout."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(ddg_search, query, max_results), timeout=timeout_sec)
     except Exception:
         return []
 
@@ -217,7 +225,10 @@ async def direct_fetch_pages(urls: list[str], timeout_sec: float = 12.0) -> dict
             except Exception:
                 return
 
-        await asyncio.gather(*(_one(u) for u in targets))
+        try:
+            await asyncio.wait_for(asyncio.gather(*(_one(u) for u in targets)), timeout=timeout_sec + 3.0)
+        except Exception:
+            pass
     return out
 
 

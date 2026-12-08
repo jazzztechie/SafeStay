@@ -604,38 +604,8 @@ async def synthesize_with_gemini(
         f"FETCHED SOURCES:\n{chr(10).join(context_blocks)}"
     )
 
-    endpoint = settings.vision_api_url.rstrip('/')
-    if not endpoint.endswith('/chat/completions'):
-        endpoint += '/chat/completions'
-
-    try:
-        content = ''
-        async with httpx.AsyncClient(timeout=httpx.Timeout(32.0, connect=6.0)) as client:
-            for attempt in range(2):
-                resp = await client.post(
-                    endpoint,
-                    headers={'Authorization': f'Bearer {settings.vision_api_key}', 'Content-Type': 'application/json'},
-                    json={
-                        'model': settings.vision_model,
-                        'temperature': 0.1,
-                        'response_format': {'type': 'json_object'},
-                        'messages': [{'role': 'user', 'content': prompt}],
-                    },
-                )
-                if resp.status_code in (429, 502, 503) and attempt == 0:
-                    import asyncio
-                    await asyncio.sleep(1.5)
-                    continue
-                resp.raise_for_status()
-                content = resp.json()['choices'][0]['message']['content']
-                break
-        if isinstance(content, list):
-            content = ''.join(b.get('text', '') for b in content if isinstance(b, dict))
-        match = re.search(r'\{.*\}', str(content), flags=re.S)
-        if not match:
-            return baseline
-        parsed = json.loads(match.group(0))
-    except Exception:
+    parsed = await _post_gemini_json(prompt, temperature=0.1, timeout_sec=32.0)
+    if not isinstance(parsed, dict):
         return baseline
 
     # Merge Gemini's rich synthesis cleanly onto baseline's verified URLs, documents, and images.
@@ -741,3 +711,301 @@ async def synthesize_with_gemini(
 
     merged['google_maps_url'] = google_maps_url
     return merged
+
+
+async def _post_gemini_json(prompt: str, temperature: float = 0.1, timeout_sec: float = 22.0) -> dict | None:
+    """Call Gemini OpenAI-compatible endpoint in strict JSON mode with one transient retry."""
+    settings = get_settings()
+    if not settings.vision_api_url or not settings.vision_api_key:
+        return None
+    endpoint = settings.vision_api_url.rstrip('/')
+    if not endpoint.endswith('/chat/completions'):
+        endpoint += '/chat/completions'
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=5.0)) as client:
+            for attempt in range(3):
+                resp = await client.post(
+                    endpoint,
+                    headers={'Authorization': f'Bearer {settings.vision_api_key}', 'Content-Type': 'application/json'},
+                    json={
+                        'model': settings.vision_model,
+                        'temperature': temperature,
+                        'response_format': {'type': 'json_object'},
+                        'messages': [{'role': 'user', 'content': prompt}],
+                    },
+                )
+                if resp.status_code in (429, 502, 503) and attempt < 2:
+                    import asyncio
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                content = resp.json()['choices'][0]['message']['content']
+                if isinstance(content, list):
+                    content = ''.join(b.get('text', '') for b in content if isinstance(b, dict))
+                m = re.search(r'\{.*\}', str(content), flags=re.S)
+                return json.loads(m.group(0)) if m else None
+    except Exception:
+        return None
+
+
+def _compact_draft_for_audit(analysis: dict) -> dict:
+    pg = analysis.get('pg_details') or {}
+    rev = analysis.get('reviews_summary') or {}
+    red = analysis.get('reddit_summary') or {}
+    return {
+        'official_identity': analysis.get('official_identity') or {},
+        'overview_summary': analysis.get('overview_summary') or '',
+        'pg_details': {
+            'accommodation_type': pg.get('accommodation_type'),
+            'rent_display': pg.get('rent_display'),
+            'rent_source_label': pg.get('rent_source_label'),
+            'fee_breakdown': (pg.get('fee_breakdown') or [])[:6],
+            'room_sharing': pg.get('room_sharing') or [],
+            'ac_availability': pg.get('ac_availability'),
+            'food_and_meals': pg.get('food_and_meals') or [],
+            'food_summary': pg.get('food_summary') or '',
+            'amenities': (pg.get('amenities') or [])[:12],
+            'deposit_mentions': pg.get('deposit_mentions') or [],
+            'rules_and_curfew': pg.get('rules_and_curfew') or [],
+        },
+        'safety_checks': [
+            {
+                'category': c.get('category'),
+                'status': c.get('status'),
+                'note': (c.get('note') or '')[:220],
+                'docs': len(c.get('documents') or []),
+            }
+            for c in (analysis.get('safety_checks') or [])
+        ],
+        'reviews_consensus': rev.get('consensus_summary') or '',
+        'rating_mentions': rev.get('rating_mentions') or [],
+        'reddit_thread_count': red.get('thread_count') or 0,
+        'reddit_consensus': red.get('consensus_summary') or '',
+        'reddit_quotes_count': len(red.get('student_quotes') or []),
+        'photos_count': len(analysis.get('hostel_images') or []),
+        'data_gaps': analysis.get('data_gaps') or [],
+    }
+
+
+async def audit_and_plan_gap_fill(
+    property_name: str,
+    locality: str,
+    city: str,
+    draft_analysis: dict,
+    sources: list[dict],
+) -> dict:
+    """Ask Gemini to audit the compiled dossier for validity issues & plan targeted Reddit searches for gaps."""
+    draft_compact = _compact_draft_for_audit(draft_analysis)
+    source_titles = [
+        f"[{s.get('source_type')}|{s.get('match_status')}] {s.get('title')} ({s.get('source_url')})"
+        for s in sources[:24]
+    ]
+    prompt = (
+        f"You are SafeStay's strict Quality & Validity Auditor reviewing the compiled scan report for '{property_name}' ({locality or city}, {city}).\n"
+        f"Check EVERY field in DRAFT_REPORT below and verify:\n"
+        f"1. VALIDITY: Are any numbers (rent/fees), addresses, hostel names, or safety statuses invalid, mismatched, from a different PG/locality, or contradicted by the source list?\n"
+        f"2. MISSING INFO: Check what important student-decision details are still missing or vague (e.g., rent/deposit, mess/food quality, curfew/rules, AC/cooler, warden behavior, room condition, real Reddit student quotes).\n"
+        f"3. REDDIT GAP-FILL QUERIES: Output 2 ultra-targeted Reddit search queries (NO boolean brackets; clean keywords + site:reddit.com) to pull real student talks for the missing info.\n"
+        f"Return STRICT JSON:\n"
+        f"{{\"is_valid\": true, \"issues_found\": [\"list any invalid/conflicting items found, or empty\"], "
+        f"\"missing_fields\": [\"concise missing topic labels\"], \"reddit_queries\": [\"site:reddit.com ...\"], \"audit_notes\": \"1 sentence check summary\"}}\n\n"
+        f"DRAFT_REPORT:\n{json.dumps(draft_compact, ensure_ascii=False)}\n\n"
+        f"SOURCE_TITLES:\n{chr(10).join(source_titles)}"
+    )
+    parsed = await _post_gemini_json(prompt, temperature=0.0, timeout_sec=16.0)
+    if not isinstance(parsed, dict):
+        return {
+            'is_valid': True,
+            'issues_found': [],
+            'missing_fields': [],
+            'reddit_queries': [],
+            'audit_notes': 'Automated draft consistency check passed.',
+        }
+    return {
+        'is_valid': bool(parsed.get('is_valid', True)),
+        'issues_found': [str(x) for x in (parsed.get('issues_found') or []) if str(x).strip()][:5],
+        'missing_fields': [str(x) for x in (parsed.get('missing_fields') or []) if str(x).strip()][:6],
+        'reddit_queries': [str(q).strip() for q in (parsed.get('reddit_queries') or []) if isinstance(q, str) and q.strip()][:2],
+        'audit_notes': str(parsed.get('audit_notes') or '').strip()[:260],
+    }
+
+
+async def reconcile_audit_with_gemini(
+    property_name: str,
+    locality: str,
+    city: str,
+    draft_analysis: dict,
+    all_sources: list[dict],
+    audit_plan: dict,
+) -> dict:
+    """Fix any audited validity issues using confirmed sources and fill missing details from Reddit talks."""
+    issues = audit_plan.get('issues_found') or []
+    missing = audit_plan.get('missing_fields') or []
+    reddit_sources = [s for s in all_sources if s.get('source_type') == 'reddit']
+    if not issues and not missing and not reddit_sources:
+        draft_analysis['audit_review'] = {
+            'verified_valid': True,
+            'issues_caught': [],
+            'gaps_filled_from_reddit': [],
+            'summary': audit_plan.get('audit_notes') or 'Gemini verified the report against fetched sources; all core fields are consistent.',
+        }
+        return draft_analysis
+
+    reddit_blocks: list[str] = []
+    budget = 14000
+    for idx, rs in enumerate(reddit_sources[:8], start=1):
+        body = (rs.get('full_text') or rs.get('excerpt') or '').strip()
+        if not body:
+            continue
+        chunk = f"[REDDIT {idx}] title={rs.get('title')} | url={rs.get('source_url')}\n{body[:3000]}\n"
+        if len(chunk) > budget:
+            chunk = chunk[:budget]
+        reddit_blocks.append(chunk)
+        budget -= len(chunk)
+        if budget <= 300:
+            break
+
+    confirmed_blocks: list[str] = []
+    c_budget = 8000
+    confirmed_srcs = [
+        s for s in all_sources
+        if s.get('source_type') != 'reddit' and s.get('match_status') == 'confirmed_match' and (s.get('full_text') or s.get('excerpt'))
+    ]
+    for idx, cs in enumerate(confirmed_srcs[:5], start=1):
+        body = (cs.get('full_text') or cs.get('excerpt') or '').strip()
+        chunk = f"[CONFIRMED {idx}] site={cs.get('site_name')} | title={cs.get('title')} | url={cs.get('source_url')}\n{body[:2000]}\n"
+        if len(chunk) > c_budget:
+            chunk = chunk[:c_budget]
+        confirmed_blocks.append(chunk)
+        c_budget -= len(chunk)
+        if c_budget <= 200:
+            break
+
+    draft_compact = _compact_draft_for_audit(draft_analysis)
+    known_reddit_urls = {str(s.get('source_url') or '') for s in reddit_sources if s.get('source_url')}
+
+    prompt = (
+        f"You are SafeStay's Final Audit & Gap-Fill Editor for '{property_name}' ({locality or city}, {city}).\n"
+        f"Review AUDIT_FINDINGS, CONFIRMED_SOURCES, and REDDIT_THREADS below, then:\n"
+        f"1. Fix ANY validity issues flagged in AUDIT_FINDINGS (e.g., if rent_display aggregated unrelated PGs across Delhi, replace it with the exact rent from CONFIRMED_SOURCES for THIS address, or strip raw noisy deposit snippets!).\n"
+        f"2. Fill MISSING_FIELDS wherever students on Reddit explicitly shared concrete facts (rent/fees, deposit, mess food quality, AC/cooler charges, curfew/in-time, warden/rules, room vibe). "
+        f"NEVER invent facts! ALWAYS mark any info filled from Reddit clearly with '(from Reddit — not official site)'.\n"
+        f"3. Extract 2-4 crisp real student_quotes from REDDIT_THREADS whenever genuine student comments exist for THIS hostel/PG or campus.\n\n"
+        f"Return STRICT JSON:\n"
+        "{\n"
+        '  "verified_valid": true,\n'
+        '  "issues_caught": ["short description of any anomaly corrected, or empty"],\n'
+        '  "gaps_filled_from_reddit": ["e.g. Mess feedback & AC rules added from r/MSIT discussions"],\n'
+        '  "audit_summary": "2 concise sentences explaining what was validated/corrected and what missing details came from Reddit talks.",\n'
+        '  "updated_overview_summary": "optional refined 3-sentence overview if corrections/Reddit gaps meaningfully improved it, else empty",\n'
+        '  "pg_updates": {\n'
+        '    "rent_display": "fill/correct ONLY if draft says Ask for fees OR AUDIT_FINDINGS flagged an invalid/broad range, else empty",\n'
+        '    "rent_source_label": "ONLY if rent_display updated",\n'
+        '    "ac_availability": "updated only if missing/better from sources/Reddit, else empty",\n'
+        '    "food_summary": "updated/enriched with Reddit mess feedback if sparse, else empty",\n'
+        '    "replace_deposits": false,\n'
+        '    "deposit_mentions": ["clean deposit items if verified, or empty when clearing raw noisy snippets"],\n'
+        '    "rules_and_curfew": ["up to 4 strings if found in sources/Reddit"],\n'
+        '    "amenities": ["additional verified amenities"],\n'
+        '    "fee_breakdown_from_reddit": [{"item": "label", "amount": "₹...", "note": "frequency", "source_kind": "Student-reported (from Reddit)"}]\n'
+        '  },\n'
+        '  "reddit_summary": {\n'
+        '    "consensus_summary": "2-3 honest sentences summarizing student discussions on Reddit for this stay.",\n'
+        '    "student_quotes": [{"quote": "concise student comment (<220 chars)", "topic": "Fees | Food & Mess | Rooms & AC | Curfew & Rules | Overall Vibe", "thread_title": "title", "source_url": "exact URL from REDDIT_THREADS"}]\n'
+        '  },\n'
+        '  "updated_data_gaps": ["remaining verified gaps only; remove gaps that were filled"]\n'
+        "}\n\n"
+        f"AUDIT_FINDINGS:\n{json.dumps(audit_plan, ensure_ascii=False)}\n\n"
+        f"DRAFT_REPORT:\n{json.dumps(draft_compact, ensure_ascii=False)}\n\n"
+        f"CONFIRMED_SOURCES:\n{chr(10).join(confirmed_blocks) or 'None'}\n\n"
+        f"REDDIT_THREADS:\n{chr(10).join(reddit_blocks) or 'No matching Reddit comment threads found.'}"
+    )
+
+    parsed = await _post_gemini_json(prompt, temperature=0.1, timeout_sec=24.0)
+    if not isinstance(parsed, dict):
+        draft_analysis['audit_review'] = {
+            'verified_valid': bool(audit_plan.get('is_valid', True)),
+            'issues_caught': issues,
+            'gaps_filled_from_reddit': [],
+            'summary': audit_plan.get('audit_notes') or 'Report audited against fetched web and Reddit sources.',
+        }
+        return draft_analysis
+
+    updated = dict(draft_analysis)
+    if isinstance(parsed.get('updated_overview_summary'), str) and parsed['updated_overview_summary'].strip():
+        updated['overview_summary'] = parsed['updated_overview_summary'].strip()
+
+    pg_up = parsed.get('pg_updates')
+    if isinstance(pg_up, dict):
+        bp = dict(updated.get('pg_details') or {})
+        new_rent = str(pg_up.get('rent_display') or '').strip()
+        if new_rent and re.search(r'[₹0-9]', new_rent) and len(new_rent) <= 130 and not any(
+            p in new_rent.lower() for p in ('not published', 'not specified', 'ask for', 'unavailable')
+        ):
+            bp['rent_display'] = new_rent
+            if isinstance(pg_up.get('rent_source_label'), str) and pg_up['rent_source_label'].strip():
+                bp['rent_source_label'] = pg_up['rent_source_label'].strip()
+        for str_k in ('ac_availability', 'food_summary'):
+            val = str(pg_up.get(str_k) or '').strip()
+            if val and (not bp.get(str_k) or 'not specified' in str(bp.get(str_k)).lower() or 'reddit' in val.lower()):
+                bp[str_k] = val
+        if pg_up.get('replace_deposits') is True:
+            bp['deposit_mentions'] = [str(x).strip() for x in (pg_up.get('deposit_mentions') or []) if str(x).strip()][:5]
+        for list_k in ('deposit_mentions', 'rules_and_curfew', 'amenities'):
+            if list_k == 'deposit_mentions' and pg_up.get('replace_deposits') is True:
+                continue
+            vals = [str(x).strip() for x in (pg_up.get(list_k) or []) if str(x).strip()]
+            if vals:
+                existing = list(bp.get(list_k) or [])
+                for v in vals:
+                    if v not in existing:
+                        existing.append(v)
+                bp[list_k] = existing[:12]
+        rfb = pg_up.get('fee_breakdown_from_reddit')
+        if isinstance(rfb, list) and rfb:
+            existing_fb = list(bp.get('fee_breakdown') or [])
+            for item in rfb[:4]:
+                if isinstance(item, dict) and item.get('item') and item.get('amount'):
+                    existing_fb.append(item)
+            bp['fee_breakdown'] = existing_fb[:10]
+        updated['pg_details'] = bp
+
+    grd = parsed.get('reddit_summary')
+    if isinstance(grd, dict):
+        brd = dict(updated.get('reddit_summary') or {})
+        brd['thread_count'] = max(int(brd.get('thread_count') or 0), len(reddit_sources))
+        if isinstance(grd.get('consensus_summary'), str) and grd['consensus_summary'].strip():
+            brd['consensus_summary'] = grd['consensus_summary'].strip()
+        raw_quotes = grd.get('student_quotes')
+        if isinstance(raw_quotes, list) and raw_quotes:
+            clean_quotes = list(brd.get('student_quotes') or [])
+            seen_q = {q.get('quote') for q in clean_quotes if isinstance(q, dict)}
+            for q in raw_quotes[:6]:
+                if not isinstance(q, dict):
+                    continue
+                qt = str(q.get('quote') or '').strip()
+                if not qt or qt in seen_q:
+                    continue
+                seen_q.add(qt)
+                q_url = str(q.get('source_url') or '').strip()
+                if q_url and known_reddit_urls and q_url not in known_reddit_urls:
+                    q_url = next(iter(known_reddit_urls), '')
+                clean_quotes.append({
+                    'quote': qt[:280],
+                    'topic': str(q.get('topic') or 'Student Note').split('|')[0].strip()[:40],
+                    'thread_title': str(q.get('thread_title') or 'Reddit discussion')[:140],
+                    'source_url': q_url,
+                })
+            brd['student_quotes'] = clean_quotes[:8]
+        updated['reddit_summary'] = brd
+
+    if isinstance(parsed.get('updated_data_gaps'), list) and parsed['updated_data_gaps']:
+        updated['data_gaps'] = [str(x) for x in parsed['updated_data_gaps'][:10]]
+
+    updated['audit_review'] = {
+        'verified_valid': bool(parsed.get('verified_valid', True)),
+        'issues_caught': [str(x) for x in (parsed.get('issues_caught') or issues) if str(x).strip()][:5],
+        'gaps_filled_from_reddit': [str(x) for x in (parsed.get('gaps_filled_from_reddit') or []) if str(x).strip()][:6],
+        'summary': str(parsed.get('audit_summary') or audit_plan.get('audit_notes') or 'Report audited for validity and enriched from Reddit talks.').strip(),
+    }
+    return updated

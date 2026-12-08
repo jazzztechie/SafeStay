@@ -410,11 +410,18 @@ async def run_gov_compliance_checks(
             'candidate_pdfs': [],
         }
 
-    async with AsyncSession(impersonate='chrome', timeout=15, verify=False) as session:
-        mcd_res, dfs_res = await asyncio.gather(
-            check_mcd_booking_register(session, name, address, locality),
-            check_dfs_centralized_orders(session, name, address, locality),
-        )
+    try:
+        async with AsyncSession(impersonate='chrome', timeout=12, verify=False) as session:
+            mcd_res, dfs_res = await asyncio.wait_for(
+                asyncio.gather(
+                    check_mcd_booking_register(session, name, address, locality),
+                    check_dfs_centralized_orders(session, name, address, locality),
+                ),
+                timeout=16.0,
+            )
+    except Exception as exc:
+        mcd_res = {'checked': False, 'portal_url': MCD_BOOKING_PAGE, 'status': 'timeout', 'summary': f'MCD lookup timed out ({type(exc).__name__}); verify manually on MCD booking portal.'}
+        dfs_res = {'checked': False, 'portal_url': f'{DELHI_COS_URL}?field_domain_id_value=DFS', 'status': 'timeout', 'summary': 'DFS lookup timed out; verify manually on dfs.delhi.gov.in.'}
 
     sources: list[dict] = []
     candidate_pdfs: list[dict] = []
