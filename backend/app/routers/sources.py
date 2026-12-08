@@ -26,6 +26,7 @@ from app.services.web_research import (
     direct_fetch_pages,
     hop1_entity_planner,
     reddit_json_search,
+    verify_hostel_photos_with_vision,
 )
 
 router = APIRouter(prefix='/sources', tags=['web sources'])
@@ -83,6 +84,7 @@ OFFICIAL_DOMAINS: dict[str, tuple[str, ...]] = {
 
 BLOCKED_PHOTO_HOSTS = (
     'zollege.', 'collegebatch.', 'careers360.',
+    'shiksha.', 'collegedunia.', 'i.ytimg.com', 'img.youtube.com',
     'getmyuni.', 'collegepravesh.', 'sarvgyan.', 'jagranjosh.', 'vidyavision.',
     'universitykart.', 'admissionindia.', 'sulekha.',
     'booking.com', 'hostelworld.', 'agoda.',
@@ -96,6 +98,7 @@ OTHER_COLLEGE_PHOTO_TOKENS = (
     'emblem', 'ashoka', 'satyamev', 'ministry', 'seal', 'digital-india', 'digitalindia',
     'azadi', 'swachh', 'swatch', 'mygov', 'gov_logo', 'gov-logo', 'nic.png', 'india-gov', 'g20',
     '/faculty/', '/staff/', '/place/small/', '/_next/image', '/blog/', '/static/img/team/', 'share-default',
+    'shiksha.', 'collegedunia.', 'i.ytimg.com', 'img.youtube.com', '_205x160', '/articles/', '_m.jpeg', 'mediadata/images/articles',
 )
 
 
@@ -202,12 +205,16 @@ def _is_allowed_official_photo(
     # Never extract photos from government portals (.gov.in / .nic.in) — prevents Ashoka emblems & ministry logos.
     if any(img_host.endswith(suf) or src_host.endswith(suf) for suf in GOV_REGULATORY_SUFFIXES):
         return False
+    if any(b in src_host or b in img_host for b in BLOCKED_PHOTO_HOSTS):
+        return False
     if any(tok in img_lower for tok in OTHER_COLLEGE_PHOTO_TOKENS):
         return False
     if source_type in ('reddit', 'google', 'other'):
         return False
 
-    is_trusted_portal = any(p in src_host for p in TRUSTED_PORTAL_HOSTS)
+    is_trusted_portal = any(p in src_host for p in TRUSTED_PORTAL_HOSTS) and not any(
+        b in src_host for b in ('shiksha.', 'collegedunia.')
+    )
     if target_insts:
         if source_type == 'official':
             allowed_domains = [d for inst in target_insts for d in OFFICIAL_DOMAINS.get(inst, ())]
@@ -1185,9 +1192,16 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                 }
                 for item in entries.values()
             ]
-            final_analysis = await reconcile_audit_with_gemini(
+            # Run Gemini Vision photo authentication concurrently with Reddit audit reconciliation
+            vision_photo_task = verify_hostel_photos_with_vision(
+                final_analysis.get('hostel_images') or [], canon_name,
+            )
+            reconcile_task = reconcile_audit_with_gemini(
                 canon_name, locality, city, final_analysis, all_sources_for_audit, audit_plan,
             )
+            final_analysis, verified_photos = await asyncio.gather(reconcile_task, vision_photo_task)
+            if isinstance(verified_photos, list):
+                final_analysis['hostel_images'] = verified_photos
             final_analysis = _sanitize_analysis(final_analysis, canon_name, locality)
 
             final_analysis['govt_verification'] = {

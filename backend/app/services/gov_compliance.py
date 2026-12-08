@@ -366,6 +366,11 @@ async def check_dfs_centralized_orders(
             for row in rows:
                 subj_norm = _norm(row['subject'])
                 subj_words = set(subj_norm.split())
+                # Never confuse a neighboring college on the same road (e.g. Bharti College at C-4 Janakpuri vs MSIT)
+                if core_words and not any(w in subj_words for w in core_words) and any(
+                    comp in subj_norm for comp in ('bharti college', 'bharati college', 'hospital', 'mall', 'haldiram', 'vidyalaya')
+                ):
+                    continue
                 # Require strong distinctive entity match OR plot+street match (never unrelated restaurants/schools in same colony)
                 has_entity = (
                     (len(core_words) >= 2 and all(w in subj_words for w in core_words[:2]))
@@ -376,6 +381,16 @@ async def check_dfs_centralized_orders(
                     seen_pdfs.add(row['pdf_url'])
                     matches.append(row)
 
+    is_college_hostel = any(k in f'{name} {address}'.lower() for k in ('msit', 'igdtuw', 'dtu', 'nsut', 'mait', 'bpit', 'university', 'institute', 'college'))
+    dfs_rule_note = (
+        "Note (Delhi Fire Service Rules, 2010 — Rules 27, 33, 35 & NBC Part 4): Educational campus buildings >9m (or 3+ storeys) "
+        "require a DFS Fire Safety Certificate, and DFS inspects distinct hostel blocks separately from academic blocks unless the hostel "
+        "block is explicitly covered inside the same campus FSC—confirm with the warden whether the campus FSC specifically lists the hostel building."
+        if is_college_hostel
+        else
+        "Note (Delhi Fire Service Rules, 2010): Guest houses/hostels >12m (above Ground + 3 floors) or operating a basement require an active "
+        "Delhi Fire Service FSC displayed or verified on-site."
+    )
     portal_link = f"{DELHI_COS_URL}?field_domain_id_value=DFS"
     return {
         'checked': True,
@@ -384,12 +399,11 @@ async def check_dfs_centralized_orders(
         'matched_records': matches[:6],
         'status': 'dfs_record_found' if matches else 'no_dfs_record_online',
         'summary': (
-            f"Found {len(matches)} Delhi Fire Service FSC/Order PDF(s) in delhi.gov.in matching '{name}'."
+            f"Found {len(matches)} Delhi Fire Service FSC/Order PDF(s) in delhi.gov.in matching '{name}'. {dfs_rule_note}"
             if matches
             else (
                 f"Checked Delhi Fire Service centralized orders portal (terms: {', '.join(queries_run) or name}): "
-                "0 public property-specific FSC/Fire NOC PDFs listed online. Note: under DFS rules, guest houses/hostels >12m "
-                "(above Ground + 3 floors) or with basements require a physical FSC displayed or verified on-site."
+                f"0 public property-specific FSC/Fire NOC PDFs listed online. {dfs_rule_note}"
             )
         ),
     }

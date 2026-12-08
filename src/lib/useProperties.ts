@@ -9,6 +9,8 @@ const BLOCKED_COVER_SUBSTRINGS = [
   '.gov.in', '.nic.in', 'emblem', 'ashoka', 'satyamev', 'ministry', 'seal',
   'digital-india', 'digitalindia', 'azadi', 'swachh', 'swatch', 'mygov',
   'gov_logo', 'gov-logo', 'nic.png', 'india-gov', 'g20',
+  'shiksha.', 'collegedunia.', 'i.ytimg.com', 'img.youtube.com',
+  '_205x160', '/articles/', '_m.jpeg', 'share-default',
 ]
 
 export function isValidFeeText(raw?: string | null): boolean {
@@ -44,7 +46,7 @@ function isAllowedCoverUrl(img: { url?: string; source_type?: string; match_stat
   if (srcType === 'official' || srcType === 'property_site') return true
   if (srcType === 'review_platform') {
     const trusted = [
-      'justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.', 'collegedunia.', 'shiksha.',
+      'justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.',
       'hostel360.in', 'roomniva.com', 'propjd.com', 'magicpin.in', 'yappe.in', 'cofynd.com',
       'your-space.in', 'zolostays.com', 'stanzaliving.com',
     ]

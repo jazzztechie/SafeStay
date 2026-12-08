@@ -15,11 +15,16 @@ MAX_PDF_CANDIDATES = 10
 JUNK_PDF_TOKENS = (
     'holiday', 'holidays', 'timetable', 'time-table', 'date-sheet', 'datesheet',
     'syllabus', 'admit-card', 'waiting-list', 'waitlist', 'selection-list',
-    'selected_candidates', 'selected-candidates', 'shortlisted', 'first-list',
+    'selected_candidates', 'selected-candidates', 'selected-first', 'students-selected',
+    'hostel-selected', 'list-of-students', 'shortlisted', 'first-list',
     'second-list', 'third-list', 'rti_act', 'rti-act', 'vigilance', 'budget_speech',
     'i4c_handbook', 'feedback-system', 'booking-form', 'application-form',
-    'admission-form', 'leave-book', 'ati.pdf', 'question-paper', 'merit_coll',
-    'academic-calendar', 'exam-schedule', 'placement-brochure',
+    'admission-form', 'registration-form', 'leave-book', 'ati.pdf', 'question-paper',
+    'merit_coll', 'academic-calendar', 'exam-schedule', 'placement-brochure',
+    'placement_count', 'placement count', 'placement report', 'placement cell',
+    'placement stats', 'placement record', 'placement data', 'placed students',
+    'sws.delhi.gov.in', 'swsdelhistoreapi', 'msnh.pdf',
+    'magazine', 'moot-court', 'advisory.pdf', 'extension-notice', 'service-rules',
 )
 
 KEEP_IF_PRESENT_TOKENS = (
@@ -82,11 +87,13 @@ def is_junk_pdf_candidate(url: str, link_label: str = '') -> bool:
     if any(tok in blob for tok in JUNK_PDF_TOKENS):
         if not any(keep in blob for keep in KEEP_IF_PRESENT_TOKENS):
             return True
-        # Even if 'hostel' or 'fee' appears, pure admission/candidate lists are not compliance records
+        # Reject placement reports & pure student admission roll lists even if college name matches
         if any(hard in blob for hard in (
-            'selected_candidates', 'waiting-list', 'shortlisted', 'first-list',
-            'second-list', 'third-list', 'admission-form', 'booking-form',
+            'selected_candidates', 'selected-first', 'students-selected', 'hostel-selected',
+            'list-of-students', 'waiting-list', 'shortlisted', 'first-list',
+            'second-list', 'third-list', 'admission-form', 'registration-form', 'booking-form',
             'holiday', 'budget_speech', 'rti_act', 'rti-act', 'vigilance', 'i4c_handbook',
+            'sws.delhi.gov.in', 'msnh.pdf', 'merit_coll', 'placement', 'magazine',
         )):
             return True
     return False
@@ -128,8 +135,14 @@ def _matches_target_property(
             for inst in target_insts
             for alias in inst_aliases.get(inst, (inst,))
         )
+        # Reject institutional circulars that are purely placement batches (e.g. IGDTUW placement count PDFs)
+        if 'placement count' in blob[:1500] and 'hostel' not in blob[:2000]:
+            return False
         if has_target:
-            # Exclude circulars clearly belonging ONLY to another institute
+            # Exclude circulars belonging to neighboring/different colleges (even on same road like Bharti College on C-4 Janakpuri)
+            for other_col in ('bharti college', 'bharati college', 'mait', 'bpit', 'dtu', 'nsut'):
+                if other_col in blob[:1200] and not any(re.search(rf'\b{re.escape(a)}\b', blob[:1200]) for inst in target_insts for a in inst_aliases.get(inst, (inst,))):
+                    return False
             for other_inst, aliases in inst_aliases.items():
                 if other_inst in target_insts:
                     continue
@@ -194,11 +207,77 @@ async def _inspect_single_pdf(
     ):
         return None
 
-    clean_title = (doc.get('title') or urlparse(pdf_url).path.split('/')[-1] or 'Official PDF')[:240]
-    category = _classify_pdf_text(pdf_url, clean_title, extracted[:18000])
+def _humanize_pdf_title(raw_title: str, pdf_url: str, extracted: str, category: str) -> str:
+    """Turn raw URLs or numeric PDF names (e.g. '1791648713.pdf', 'msit.in/media/...') into clear headings."""
+    candidate = (raw_title or '').strip()
+    is_url_like = bool(
+        not candidate
+        or '/' in candidate
+        or candidate.lower().endswith('.pdf')
+        or re.fullmatch(r'[0-9_-]+(?:\.pdf)?', candidate.lower())
+        or len(candidate) < 8
+    )
+    if is_url_like:
+        # Look for the cleanest meaningful line in the first 350 chars of the PDF
+        first_chunk = re.sub(r'\s+', ' ', extracted[:450]).strip()
+        filename = urlparse(pdf_url).path.split('/')[-1].rsplit('.', 1)[0]
+        readable_fn = re.sub(r'[-_]+', ' ', filename).strip()
+        if readable_fn and not re.fullmatch(r'[0-9\s]+', readable_fn) and len(readable_fn) >= 6:
+            return f'{readable_fn[:110].title()} ({category})'
+        if len(first_chunk) >= 18:
+            return f'{first_chunk[:110].rstrip(" ,:-")} ({category})'
+        return f'Verified {category} Document'
+    return candidate[:160]
+
+
+async def _inspect_single_pdf(
+    client: httpx.AsyncClient,
+    doc: dict,
+    property_name: str,
+    address: str,
+    locality: str,
+    target_insts: set[str],
+    inst_aliases: dict[str, tuple[str, ...]],
+) -> dict | None:
+    pdf_url = doc.get('document_url') or ''
+    if not pdf_url or is_junk_pdf_candidate(pdf_url, doc.get('title') or ''):
+        return None
+
+    try:
+        resp = await client.get(pdf_url, timeout=8.5, follow_redirects=True)
+        if resp.status_code >= 400:
+            return None
+        ctype = (resp.headers.get('content-type') or '').lower()
+        raw = resp.content[:MAX_PDF_BYTES]
+        if 'pdf' not in ctype and not raw.startswith(b'%PDF'):
+            return None
+        reader = PdfReader(io.BytesIO(raw))
+        pages_text: list[str] = []
+        for page in reader.pages[:MAX_PAGES_READ]:
+            try:
+                txt = (page.extract_text() or '').strip()
+            except Exception:
+                txt = ''
+            if txt:
+                pages_text.append(txt)
+        extracted = re.sub(r'\s+', ' ', '\n'.join(pages_text)).strip()
+    except Exception:
+        return None
+
+    if len(extracted) < 40:
+        return None
+
+    if not _matches_target_property(
+        pdf_url, extracted, property_name, address, locality, target_insts, inst_aliases
+    ):
+        return None
+
+    raw_title = (doc.get('title') or '')[:240]
+    category = _classify_pdf_text(pdf_url, raw_title, extracted[:18000])
     if not category:
         return None
 
+    clean_title = _humanize_pdf_title(raw_title, pdf_url, extracted, category)
     return {
         **doc,
         'title': clean_title,

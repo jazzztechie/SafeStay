@@ -20,6 +20,7 @@ BAD_PHOTO_TOKENS = (
     'play-store', 'appstore', 'playstore', 'whatsapp', 'widget', 'header-image',
     'home-banners', 'og-banner', 'default-user', 'placeholder', 'pixel', '1x1',
     '/faculty/', '/staff/', '/place/small/', '-150x150.', '-100x100.', '/_next/image', '/blog/', '/static/img/team/', 'share-default',
+    'shiksha.', 'collegedunia.', 'i.ytimg.com', 'img.youtube.com', '_205x160', '/articles/', '_m.jpeg', 'mediadata/images/articles',
 )
 
 GALLERY_HINTS = (
@@ -295,3 +296,112 @@ async def hop1_entity_planner(
         }
     except Exception:
         return fallback
+
+
+async def verify_hostel_photos_with_vision(
+    candidate_photos: list[dict],
+    property_name: str,
+    max_verify: int = 8,
+) -> list[dict]:
+    """Download candidate images, check real pixel dimensions via OpenCV, and filter via Gemini Vision so only authentic hostel/PG photos survive."""
+    if not candidate_photos:
+        return []
+    settings = get_settings()
+
+    import base64
+    import cv2
+    import numpy as np
+
+    valid_items: list[tuple[dict, str]] = []
+    async with AsyncSession(impersonate='chrome', timeout=8, verify=False) as session:
+        async def _probe_img(item: dict):
+            url = str(item.get('url') or '').strip()
+            if not url.startswith('https://'):
+                return None
+            try:
+                r = await session.get(url, allow_redirects=True)
+                ct = (r.headers.get('content-type') or '').lower()
+                raw = r.content
+                if r.status_code != 200 or ('image/' not in ct and not raw.startswith((b'\xff\xd8', b'\x89PNG', b'RIFF'))):
+                    return None
+                if len(raw) < 10_000:
+                    return None
+                arr = np.frombuffer(raw, np.uint8)
+                img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if img is None:
+                    return None
+                h, w = img.shape[:2]
+                if w < 300 or h < 200:
+                    return None
+                # Resize to <= 512px max edge for fast low-token Gemini Vision inspection
+                scale = min(1.0, 512.0 / max(w, h))
+                if scale < 1.0:
+                    img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+                ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if not ok:
+                    return None
+                return item, base64.b64encode(buf.tobytes()).decode('ascii')
+            except Exception:
+                return None
+
+        probed = await asyncio.gather(*(_probe_img(c) for c in candidate_photos[:max_verify]))
+        for res in probed:
+            if res:
+                valid_items.append(res)
+
+    if not valid_items:
+        return []
+
+    if not settings.vision_api_url or not settings.vision_api_key:
+        return [item for item, _ in valid_items]
+
+    endpoint = settings.vision_api_url.rstrip('/')
+    if not endpoint.endswith('/chat/completions'):
+        endpoint += '/chat/completions'
+
+    # Batch verify all valid candidate photos in ONE single low-latency Gemini Vision call
+    content_parts: list[dict] = [{
+        'type': 'text',
+        'text': (
+            f"You are SafeStay's photo authenticator for '{property_name}'. "
+            "Inspect each numbered image below and decide whether it is a genuine accommodation photo suitable for showing students.\n"
+            "KEEP (`keep: true`): real hostel/PG building exteriors, dorm/room interiors, study desks, dining/mess halls, courtyards, corridors, washrooms, or entrance gates OF THE HOSTEL BUILDING.\n"
+            "REJECT (`keep: false`): website logos, banners, illustrations, generic stock photos of people at laptops/computers, individual portraits/headshots, QR codes, text flyers, or unrelated campus banners.\n"
+            "Return STRICT JSON: {\"results\": [{\"index\": 0, \"keep\": true, \"caption\": \"4-7 word description of what the photo shows\"}]}"
+        ),
+    }]
+    for idx, (item, b64) in enumerate(valid_items):
+        content_parts.append({'type': 'text', 'text': f"Image {idx} (source: {item.get('site_name', '')}):"})
+        content_parts.append({'type': 'image_url', 'image_url': {'url': f'data:image/jpeg;base64,{b64}'}})
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=5.0)) as client:
+            resp = await client.post(
+                endpoint,
+                headers={'Authorization': f'Bearer {settings.vision_api_key}', 'Content-Type': 'application/json'},
+                json={
+                    'model': settings.vision_model,
+                    'temperature': 0.0,
+                    'response_format': {'type': 'json_object'},
+                    'messages': [{'role': 'user', 'content': content_parts}],
+                },
+            )
+            if resp.status_code != 200:
+                return [item for item, _ in valid_items]
+            raw_content = resp.json()['choices'][0]['message']['content']
+        m = re.search(r'\{.*\}', str(raw_content), flags=re.S)
+        if not m:
+            return [item for item, _ in valid_items]
+        parsed = json.loads(m.group(0))
+        kept: list[dict] = []
+        by_idx = {int(r['index']): r for r in (parsed.get('results') or []) if isinstance(r, dict) and 'index' in r}
+        for idx, (item, _) in enumerate(valid_items):
+            verdict = by_idx.get(idx)
+            if verdict is None:
+                kept.append(item)
+            elif verdict.get('keep') is True:
+                cap = str(verdict.get('caption') or item.get('caption') or 'Verified property photo').strip()[:140]
+                kept.append({**item, 'caption': cap})
+        return kept
+    except Exception:
+        return [item for item, _ in valid_items]

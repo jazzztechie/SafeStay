@@ -140,6 +140,21 @@ export type ScanAnalysis = {
   }
   hostel_images?: HostelImage[]
   data_gaps?: string[]
+  curated_documents?: Array<{
+    title?: string
+    url?: string
+    source_url?: string
+    category?: string
+    summary?: string
+    status?: string
+    file_type?: string
+  }>
+  curated_sources?: Array<{
+    title?: string
+    url?: string
+    source_type?: string
+    summary?: string
+  }>
   audit_review?: {
     verified_valid?: boolean
     issues_caught?: string[]
@@ -275,8 +290,11 @@ export function rememberRecentScan(scanId: string) {
 function splitSentences(text: string): string[] {
   const clean = text.trim()
   if (!clean) return []
-  const matches = clean.match(/[^.!?]+[.!?]+(?:\s|$)|[^.!?]+$/g)
-  return (matches || [clean]).map((s) => s.trim()).filter(Boolean)
+  // Split only at real sentence endings followed by whitespace + sentence starter (never mid-number decimals like 1.6L or Rs.)
+  return clean
+    .split(/(?<!\b(?:Rs|No|Dr|Mr|Ms|St|vs|etc|approx|min|max|incl|excl))(?<=[.!?])\s+(?=[A-Z0-9₹“"'(\[])/i)
+    .map((s) => s.trim())
+    .filter(Boolean)
 }
 
 export function SentenceTypewriter({
@@ -952,16 +970,18 @@ const BLOCKED_PHOTO_SUBSTRINGS = [
   '.gov.in', '.nic.in', 'emblem', 'ashoka', 'satyamev', 'ministry', 'seal',
   'digital-india', 'digitalindia', 'azadi', 'swachh', 'swatch', 'mygov',
   'gov_logo', 'gov-logo', 'nic.png', 'india-gov', 'g20', 'team.jpeg',
+  'shiksha.', 'collegedunia.', 'i.ytimg.com', 'img.youtube.com',
+  '_205x160', '/articles/', '_m.jpeg', 'share-default',
 ]
 
 export function isOfficialHostelPhoto(img: HostelImage): boolean {
   const srcType = (img.source_type || '').toLowerCase()
   const blob = `${img.url || ''} ${img.source_url || ''} ${img.site_name || ''}`.toLowerCase()
   if (BLOCKED_PHOTO_SUBSTRINGS.some((token) => blob.includes(token))) return false
-  if (srcType === 'official' || srcType === 'property_site') return true
+  if (srcType === 'official' || srcType === 'property_site' || srcType === 'owner_upload' || srcType === 'google_maps') return true
   if (srcType === 'review_platform') {
     const trusted = [
-      'justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.', 'collegedunia.', 'shiksha.',
+      'justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.',
       'hostel360.in', 'roomniva.com', 'propjd.com', 'magicpin.in', 'yappe.in', 'cofynd.com',
       'your-space.in', 'zolostays.com', 'stanzaliving.com',
     ]
@@ -970,15 +990,11 @@ export function isOfficialHostelPhoto(img: HostelImage): boolean {
   return false
 }
 
-const geocodeCache = new Map<string, { lat: number; lon: number } | null>()
-
 export function AddressMapPreview({
   name,
   address,
   locality,
   city,
-  lat: initialLat,
-  lon: initialLon,
   googleMapsUrl,
 }: {
   name: string
@@ -989,74 +1005,25 @@ export function AddressMapPreview({
   lon?: number
   googleMapsUrl?: string
 }) {
-  const query = [address || name, locality, city].filter(Boolean).join(', ')
-  const [coords, setCoords] = useState<{ lat: number; lon: number } | null>(() =>
-    typeof initialLat === 'number' && typeof initialLon === 'number'
-      ? { lat: initialLat, lon: initialLon }
-      : (geocodeCache.get(query) ?? null),
-  )
-
-  useEffect(() => {
-    if (typeof initialLat === 'number' && typeof initialLon === 'number') {
-      setCoords({ lat: initialLat, lon: initialLon })
-      return
-    }
-    if (!query || geocodeCache.has(query)) {
-      setCoords(geocodeCache.get(query) ?? null)
-      return
-    }
-    let active = true
-    fetch(`${apiBase}/api/sources/geocode?q=${encodeURIComponent(query)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!active) return
-        const resolved =
-          data && typeof data.lat === 'number' && typeof data.lon === 'number'
-            ? { lat: data.lat, lon: data.lon }
-            : null
-        geocodeCache.set(query, resolved)
-        setCoords(resolved)
-      })
-      .catch(() => {})
-    return () => {
-      active = false
-    }
-  }, [query, initialLat, initialLon])
-
+  const mapQuery = [address || name, locality, city].filter(Boolean).join(', ') || name
   const gmapsLink =
     googleMapsUrl ||
     `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([name, address, locality, city].filter(Boolean).join(' '))}`
-
-  if (!coords) {
-    return (
-      <div className="address-map-fallback">
-        <a className="button button-outline button-small" href={gmapsLink} target="_blank" rel="noreferrer">
-          <MapPin size={14} /> Open address on Google Maps <ArrowUpRight size={13} />
-        </a>
-      </div>
-    )
-  }
-
-  const delta = 0.0042
-  const bbox = `${(coords.lon - delta).toFixed(5)}%2C${(coords.lat - delta).toFixed(5)}%2C${(coords.lon + delta).toFixed(5)}%2C${(coords.lat + delta).toFixed(5)}`
-  const embedSrc = `https://www.openstreetmap.org/export/embed.html?bbox=${bbox}&layer=mapnik&marker=${coords.lat}%2C${coords.lon}`
-  const osmLink = `https://www.openstreetmap.org/?mlat=${coords.lat}&mlon=${coords.lon}#map=17/${coords.lat}/${coords.lon}`
+  const embedSrc = `https://maps.google.com/maps?q=${encodeURIComponent(mapQuery)}&t=&z=16&ie=UTF8&iwloc=&output=embed`
 
   return (
     <div className="address-map-card">
       <div className="address-map-frame">
         <iframe
-          title={`Map preview for ${name}`}
+          title={`Google Map preview for ${name}`}
           src={embedSrc}
           loading="lazy"
+          referrerPolicy="no-referrer-when-downgrade"
         />
       </div>
       <div className="address-map-actions">
         <a className="text-link" href={gmapsLink} target="_blank" rel="noreferrer">
           <MapPin size={13} /> Open in Google Maps <ArrowUpRight size={13} />
-        </a>
-        <a className="text-link" href={osmLink} target="_blank" rel="noreferrer">
-          Larger map <ArrowUpRight size={13} />
         </a>
       </div>
     </div>
@@ -1412,7 +1379,8 @@ export function ReviewsTabContent({
     analysis?.reviews_summary?.google_maps_url ||
     `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([name, locality, city].filter(Boolean).join(' '))}`
 
-  const reviewItems =
+  const PLACEMENT_NOISE_RE = /\b(placed|placement\s*(?:rate|package|cell|drive|stats)|avg\s*ctc|highest\s*package|recruiters?)\b/i
+  const rawReviewItems =
     analysis?.reviews_summary?.items && analysis.reviews_summary.items.length > 0
       ? analysis.reviews_summary.items
       : sources
@@ -1425,9 +1393,13 @@ export function ReviewsTabContent({
             rating_mentions: [] as string[],
             retrieved_at: s.retrieved_at,
           }))
+  const reviewItems = rawReviewItems.filter((item) => !PLACEMENT_NOISE_RE.test(`${item.title || ''} ${item.excerpt || ''}`))
 
-  const ratings = analysis?.reviews_summary?.rating_mentions || []
-  const consensus = analysis?.reviews_summary?.consensus_summary
+  const ratings = (analysis?.reviews_summary?.rating_mentions || []).filter((r) => !PLACEMENT_NOISE_RE.test(r))
+  const rawConsensus = analysis?.reviews_summary?.consensus_summary || ''
+  const consensus = /\b(4\s+out\s+of\s+5\s+students|5\s+out\s+of\s+5\s+students)\b/i.test(rawConsensus)
+    ? rawConsensus.replace(/\b[345]\s+out\s+of\s+5\s+students\s+(?:report|say|mention|note)\b/gi, 'Several student reviews note')
+    : rawConsensus
   const pros = analysis?.reviews_summary?.pros || []
   const cons = analysis?.reviews_summary?.cons || []
 
@@ -1519,18 +1491,141 @@ export function ReviewsTabContent({
   )
 }
 
-const SCAN_TABS = ['Overview', 'Records', 'Reviews', 'Photos', 'Community', 'Reddit', 'Sources'] as const
+const JUNK_RECORD_PATTERN = /placement\s*(?:count|report|brochure|cell|stats)|sws\.delhi\.gov\.in|selected[-\s]*first|students[-\s]*selected|list[-\s]*of[-\s]*students|admission[-\s]*list|merit_coll|msnh\.pdf|bharti\s+college|2016507556\.pdf|magazine|annual\s*report|prospectus/i
+
+export function humanizeRecordTitle(rawTitle: string, docType?: string, url?: string): string {
+  let clean = (rawTitle || '').trim()
+  if (/^\d{5,}(\.pdf)?$/i.test(clean) || /^document\.pdf$/i.test(clean) || clean.length < 4) {
+    try {
+      const seg = url ? decodeURIComponent(new URL(url).pathname.split('/').pop() || '') : ''
+      if (seg && !/^\d+\.pdf$/i.test(seg) && seg.length > 5) clean = seg
+    } catch {
+      /* ignore */
+    }
+  }
+  clean = clean.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!clean || /^\d+$/.test(clean) || /^document$/i.test(clean)) {
+    return docType ? `${docType} Disclosure` : 'Verified Official Document'
+  }
+  return clean.slice(0, 120)
+}
+
+export interface CuratedDocItem {
+  id: string
+  title: string
+  category: string
+  summary: string
+  document_url: string
+  source_url: string
+  retrieved_at?: string
+}
+
+export interface CuratedSourceItem {
+  id: string
+  title: string
+  source_type: string
+  site_name: string
+  summary: string
+  source_url: string
+  retrieved_at?: string
+}
+
+export function getCuratedDocuments(analysis: ScanAnalysis | undefined, documents: ScanDocument[]): CuratedDocItem[] {
+  const aiDocs = (analysis?.curated_documents || [])
+    .filter((d) => d?.url && !JUNK_RECORD_PATTERN.test(`${d.title || ''} ${d.url || ''} ${d.summary || ''}`))
+  if (aiDocs.length > 0) {
+    return aiDocs.slice(0, 8).map((d, i) => ({
+      id: `curated-doc-${i}-${d.url}`,
+      title: humanizeRecordTitle(d.title || '', d.category || 'Official Document', d.url),
+      category: d.category || 'Official Document',
+      summary: (d.summary || '').trim() || 'Relevant public disclosure or compliance record for this stay.',
+      document_url: d.url!,
+      source_url: d.source_url || d.url!,
+    }))
+  }
+  const seen = new Set<string>()
+  const out: CuratedDocItem[] = []
+  for (const doc of documents) {
+    const blob = `${doc.title || ''} ${doc.document_url || ''} ${doc.document_type || ''}`
+    if (JUNK_RECORD_PATTERN.test(blob)) continue
+    const key = (doc.document_url || '').split('#')[0].toLowerCase()
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      id: doc.id,
+      title: humanizeRecordTitle(doc.title, doc.document_type, doc.document_url),
+      category: doc.document_type || 'Official PDF',
+      summary: 'Verified public PDF extracted during accommodation & compliance discovery.',
+      document_url: doc.document_url,
+      source_url: doc.source_url || doc.document_url,
+      retrieved_at: doc.retrieved_at,
+    })
+    if (out.length >= 8) break
+  }
+  return out
+}
+
+export function getCuratedSources(analysis: ScanAnalysis | undefined, sources: ScanSource[]): CuratedSourceItem[] {
+  const aiSources = (analysis?.curated_sources || [])
+    .filter((s) => s?.url && !JUNK_RECORD_PATTERN.test(`${s.title || ''} ${s.url || ''} ${s.summary || ''}`))
+  if (aiSources.length > 0) {
+    return aiSources.slice(0, 10).map((s, i) => {
+      let host = 'Verified source'
+      try {
+        host = new URL(s.url!).hostname.replace(/^www\./, '')
+      } catch {
+        /* ignore */
+      }
+      return {
+        id: `curated-src-${i}-${s.url}`,
+        title: (s.title || '').trim() || host,
+        source_type: s.source_type || 'official',
+        site_name: host,
+        summary: (s.summary || '').trim() || 'Significant source contributing verified accommodation or safety context.',
+        source_url: s.url!,
+      }
+    })
+  }
+  const seen = new Set<string>()
+  const ranked = sources.filter((s) => {
+    if (s.source_type === 'reddit') return false
+    const blob = `${s.title || ''} ${s.source_url || ''} ${s.excerpt || ''}`
+    if (JUNK_RECORD_PATTERN.test(blob)) return false
+    const isPriority = s.source_type === 'official' || s.source_type === 'property_site' || s.source_type === 'review_platform'
+    return isPriority || (s.excerpt || '').trim().length > 40
+  })
+  const out: CuratedSourceItem[] = []
+  for (const s of ranked) {
+    const key = (s.source_url || '').split('#')[0].toLowerCase()
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      id: s.id,
+      title: (s.title || '').trim() || s.site_name || 'Public source',
+      source_type: s.source_type,
+      site_name: s.site_name,
+      summary: (s.excerpt || '').trim() || 'Public page containing accommodation or compliance information.',
+      source_url: s.source_url,
+      retrieved_at: s.retrieved_at,
+    })
+    if (out.length >= 10) break
+  }
+  return out
+}
+
+const SCAN_TABS = ['Overview', 'Records', 'Reviews', 'Photos', 'Community', 'Reddit'] as const
 export type ScanTab = (typeof SCAN_TABS)[number]
 
 function normalizeRequestedTab(raw: string | null): ScanTab {
   if (!raw) return 'Overview'
   const clean = raw.trim().toLowerCase()
-  if (clean === 'records' || clean === 'paperwork' || clean === 'official pdfs') return 'Records'
+  if (clean === 'records' || clean === 'paperwork' || clean === 'official pdfs' || clean === 'sources' || clean === 'all sources') {
+    return 'Records'
+  }
   if (clean === 'reviews') return 'Reviews'
   if (clean === 'photos') return 'Photos'
   if (clean === 'community' || clean === 'ask') return 'Community'
   if (clean === 'reddit') return 'Reddit'
-  if (clean === 'sources' || clean === 'all sources') return 'Sources'
   return 'Overview'
 }
 
@@ -1641,9 +1736,11 @@ export function ScanReportPage({
   const sources = scan.sources || []
   const documents = scan.documents || []
   const redditSources = sources.filter((s) => s.source_type === 'reddit')
-  const nonRedditSources = sources.filter((s) => s.source_type !== 'reddit')
-  const filteredAllSources =
-    sourceFilter === 'all' ? nonRedditSources : nonRedditSources.filter((s) => s.source_type === sourceFilter)
+  const curatedDocs = getCuratedDocuments(scan.analysis, documents)
+  const curatedSources = getCuratedSources(scan.analysis, sources)
+  const filteredCuratedSources =
+    sourceFilter === 'all' ? curatedSources : curatedSources.filter((s) => s.source_type === sourceFilter)
+  const totalRecordCount = curatedDocs.length + curatedSources.length
   const images = (scan.analysis?.hostel_images || []).filter(isOfficialHostelPhoto)
   const studentQuotes = scan.analysis?.reddit_summary?.student_quotes || []
   const pg = scan.analysis?.pg_details
@@ -1682,8 +1779,8 @@ export function ScanReportPage({
             <h1>{displayName}</h1>
             <p>
               {pg?.accommodation_type || 'PG / Hostel'} <span>·</span>{' '}
-              {pg?.ac_availability || 'Checking room details'} <span>·</span> {scan.sources_found} public source(s) &amp;{' '}
-              {scan.documents_found} PDF link(s)
+              {pg?.ac_availability || 'Checking room details'} <span>·</span> {curatedSources.length} verified source(s) &amp;{' '}
+              {curatedDocs.length} key PDF(s)
             </p>
           </div>
           <div className="scan-header-actions">
@@ -1739,7 +1836,7 @@ export function ScanReportPage({
                 onKeyDown={(e) => onTabKeyDown(e, idx)}
               >
                 {t}
-                {t === 'Records' && documents.length > 0 ? ` (${documents.length})` : ''}
+                {t === 'Records' && totalRecordCount > 0 ? ` (${totalRecordCount})` : ''}
                 {t === 'Photos' && images.length > 0 ? ` (${images.length})` : ''}
                 {t === 'Reddit' && redditSources.length > 0 ? ` (${redditSources.length})` : ''}
               </button>
@@ -1796,67 +1893,120 @@ export function ScanReportPage({
               <div className="clean-tab-header">
                 <div>
                   <span className="eyebrow">Every finding needs a source</span>
-                  <h2>Paper trail &amp; official PDFs ({documents.length})</h2>
+                  <h2>Verified records &amp; key sources ({totalRecordCount})</h2>
                 </div>
                 <small>
-                  Public documents and disclosures found online. Always confirm dates and validity directly with the
-                  issuing authority or operator.
+                  Filtered to relevant disclosures, compliance records, and key pages verified for this stay.
+                  Always confirm dates and validity directly with the issuing authority or operator.
                 </small>
               </div>
-              {documents.length > 0 ? (
-                <div className="source-document-grid stagger-list">
-                  {documents.map((doc, idx) => {
-                    const showPreview = previewDocId === doc.id
-                    return (
+
+              {curatedDocs.length > 0 && (
+                <section className="analysis-section">
+                  <h3>Relevant PDFs &amp; official disclosures ({curatedDocs.length})</h3>
+                  <div className="source-document-grid stagger-list">
+                    {curatedDocs.map((doc, idx) => {
+                      const showPreview = previewDocId === doc.id
+                      return (
+                        <article
+                          className="record-card clean-doc-card stagger-item"
+                          key={doc.id}
+                          style={{ '--sibling-index': idx + 1 } as CSSProperties}
+                        >
+                          <div className="record-card-top">
+                            <strong>{doc.category}</strong>
+                            <span className="record-status status-record_found">
+                              <i className="dot" /> Verified PDF
+                            </span>
+                          </div>
+                          <h4>{doc.title}</h4>
+                          <p className="excerpt-clamp">{doc.summary}</p>
+                          <div className="doc-card-actions">
+                            <a className="button button-dark button-small" href={doc.document_url} target="_blank" rel="noreferrer">
+                              Open PDF <ArrowUpRight size={13} />
+                            </a>
+                            <a className="text-link" href={doc.source_url} target="_blank" rel="noreferrer">
+                              Source link <ArrowUpRight size={13} />
+                            </a>
+                            <button
+                              type="button"
+                              className="text-link-button"
+                              onClick={() => setPreviewDocId(showPreview ? null : doc.id)}
+                            >
+                              {showPreview ? 'Hide preview' : 'Quick preview'}
+                            </button>
+                          </div>
+                          {showPreview && (
+                            <iframe
+                              title={`${doc.title} PDF`}
+                              src={doc.document_url}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                            />
+                          )}
+                        </article>
+                      )
+                    })}
+                  </div>
+                </section>
+              )}
+
+              <section className="analysis-section">
+                <div className="clean-tab-header">
+                  <div>
+                    <h3>Verified source links ({filteredCuratedSources.length})</h3>
+                  </div>
+                  {curatedSources.length > 0 && (
+                    <div className="theater-topic-pills" role="group" aria-label="Filter curated sources by type">
+                      {[
+                        ['all', 'All'],
+                        ['official', 'Official'],
+                        ['property_site', 'Property'],
+                        ['review_platform', 'Reviews'],
+                      ].map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={`theater-pill ${sourceFilter === val ? 'is-selected' : ''}`}
+                          onClick={() => setSourceFilter(val)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {filteredCuratedSources.length > 0 ? (
+                  <div className="source-card-grid stagger-list">
+                    {filteredCuratedSources.map((item, idx) => (
                       <article
-                        className="record-card clean-doc-card stagger-item"
-                        key={doc.id}
+                        className="source-card stagger-item"
+                        key={item.id}
                         style={{ '--sibling-index': idx + 1 } as CSSProperties}
                       >
-                        <div className="record-card-top">
-                          <strong>{doc.document_type}</strong>
-                          <span className="record-status status-record_found">
-                            <i className="dot" /> Public PDF
-                          </span>
-                        </div>
-                        <p className="doc-title-clamp">{doc.title}</p>
-                        <div className="record-meta">
-                          <span>Found {new Date(doc.retrieved_at).toLocaleDateString()}</span>
-                        </div>
-                        <div className="doc-card-actions">
-                          <a className="button button-dark button-small" href={doc.document_url} target="_blank" rel="noreferrer">
-                            Open PDF <ArrowUpRight size={13} />
-                          </a>
-                          <a className="text-link" href={doc.source_url} target="_blank" rel="noreferrer">
-                            Source page <ArrowUpRight size={13} />
-                          </a>
-                          <button
-                            type="button"
-                            className="text-link-button"
-                            onClick={() => setPreviewDocId(showPreview ? null : doc.id)}
-                          >
-                            {showPreview ? 'Hide preview' : 'Quick preview'}
-                          </button>
-                        </div>
-                        {showPreview && (
-                          <iframe
-                            title={`${doc.title} PDF`}
-                            src={doc.document_url}
-                            loading="lazy"
-                            referrerPolicy="no-referrer"
-                          />
-                        )}
+                        <small className="source-kind">{item.source_type.replace('_', ' ')} · {item.site_name}</small>
+                        <h4>{item.title}</h4>
+                        <p className="excerpt-clamp">{item.summary}</p>
+                        <a className="text-link" href={item.source_url} target="_blank" rel="noreferrer">
+                          Open link <ArrowUpRight size={14} />
+                        </a>
                       </article>
-                    )
-                  })}
-                </div>
-              ) : (
-                <div className="empty-state compact">
-                  <FileText size={22} />
-                  <h3>No public PDFs indexed for this search</h3>
-                  <p>Check the official municipal, fire safety, registration, and court portals directly.</p>
-                </div>
-              )}
+                    ))}
+                  </div>
+                ) : curatedDocs.length === 0 ? (
+                  <div className="empty-state compact">
+                    <FileText size={22} />
+                    <h3>No relevant records or verified sources indexed yet</h3>
+                    <p>Check the official municipal, fire safety, registration, and institutional portals directly.</p>
+                  </div>
+                ) : (
+                  <div className="empty-state compact">
+                    <FileSearch size={22} />
+                    <h3>No sources match this filter</h3>
+                  </div>
+                )}
+              </section>
             </div>
           )}
 
@@ -1985,61 +2135,6 @@ export function ScanReportPage({
                       Search Reddit directly <ArrowUpRight size={14} />
                     </a>
                   </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {tab === 'Sources' && (
-            <div className="tab-panel">
-              <div className="clean-tab-header">
-                <div>
-                  <span className="eyebrow">Open the evidence at its source</span>
-                  <h2>Public web sources ({filteredAllSources.length})</h2>
-                </div>
-                <div className="theater-topic-pills" role="group" aria-label="Filter web sources by type">
-                  {[
-                    ['all', 'All'],
-                    ['official', 'Official'],
-                    ['property_site', 'Property'],
-                    ['review_platform', 'Reviews'],
-                    ['other', 'Other'],
-                  ].map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      className={`theater-pill ${sourceFilter === val ? 'is-selected' : ''}`}
-                      onClick={() => setSourceFilter(val)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              {filteredAllSources.length > 0 ? (
-                <div className="source-card-grid stagger-list">
-                  {filteredAllSources.map((item, idx) => (
-                    <article
-                      className="source-card stagger-item"
-                      key={item.id}
-                      style={{ '--sibling-index': idx + 1 } as CSSProperties}
-                    >
-                      <small className="source-kind">{item.source_type.replace('_', ' ')}</small>
-                      <h4>{item.title}</h4>
-                      <span className="source-domain">
-                        {item.site_name} · {new Date(item.retrieved_at).toLocaleDateString()}
-                      </span>
-                      <p className="excerpt-clamp">{item.excerpt || 'Open the original web page for full details.'}</p>
-                      <a className="text-link" href={item.source_url} target="_blank" rel="noreferrer">
-                        Open original source <ArrowUpRight size={14} />
-                      </a>
-                    </article>
-                  ))}
-                </div>
-              ) : (
-                <div className="empty-state compact">
-                  <FileSearch size={22} />
-                  <h3>No web pages match this source filter</h3>
                 </div>
               )}
             </div>

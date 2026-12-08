@@ -21,7 +21,7 @@ SAFETY_RULES: list[tuple[str, tuple[str, ...], str]] = [
     (
         'Fire safety & NOC',
         ('fire safety', 'fire noc', 'fire certificate', 'fire no objection', 'dfs.delhi', 'delhi fire service', 'firefighting', 'fire extinguisher', 'fire exit', 'fire safety committee', 'f6/dfs'),
-        'Confirm an active Delhi Fire Service NOC if applicable and inspect fire exits/extinguishers in person.',
+        'Under Delhi Fire Service Rules, 2010 (Rules 27, 33, 35 & NBC Part 4), educational buildings >9m (3+ storeys) and guest houses >12m require a formal DFS Fire Safety Certificate. On-campus hostel blocks are inspected separately from academic blocks unless explicitly covered inside the college FSC—confirm block coverage and check fire exits/extinguishers in person.',
     ),
     (
         'Building plan & occupancy',
@@ -88,6 +88,7 @@ BAD_IMAGE_TOKENS = (
     'emblem', 'ashoka', 'satyamev', 'ministry', 'seal', 'digital-india', 'digitalindia',
     'azadi', 'swachh', 'swatch', 'mygov', 'gov_logo', 'gov-logo', 'nic.png', 'india-gov', 'g20',
     '/faculty/', '/staff/', '/place/small/', '/_next/image', '/blog/', '/static/img/team/', 'share-default',
+    'shiksha.', 'collegedunia.', 'i.ytimg.com', 'img.youtube.com', '_205x160', '/articles/', '_m.jpeg', 'mediadata/images/articles',
 )
 
 
@@ -119,13 +120,13 @@ def extract_hostel_images(sources: list[dict]) -> list[dict]:
     """Collect verified hostel/PG photos strictly from official sites and Name+Address-matched portals (never govt emblems)."""
     blocked_photo_domains = (
         'reddit.com', 'redd.it', 'redditmedia.com', 'imgur.com',
+        'shiksha.', 'collegedunia.', 'i.ytimg.com', 'img.youtube.com',
         'amity', 'nitgoa', 'header-image', 'home-banners', 'ico-skip', 'screenreader',
         '.gov.in', '.nic.in', 'emblem', 'ashoka', 'satyamev', 'digital-india', 'mygov',
-        'team.jpeg', 'collegedunia%20team',
+        'team.jpeg', 'collegedunia%20team', '_205x160', '/articles/',
     )
     trusted_listing_hosts = (
         'justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.',
-        'collegedunia.', 'shiksha.', 'sulekha.', 'zollege.',
         'hostel360.in', 'roomniva.com', 'propjd.com', 'magicpin.in',
         'cofynd.com', 'yappe.in', 'your-space.in', 'zolostays.com', 'stanzaliving.com',
     )
@@ -433,10 +434,16 @@ def analyze_scan_results(
 
     review_items = []
     extracted_ratings: list[str] = []
+    stay_ctx_re = re.compile(r'\b(hostel|pg|paying guest|mess|room|warden|curfew|stay|accommodation|living|dorm)\b', re.IGNORECASE)
     for src in sources:
         if src.get('source_type') in ('review_platform', 'other'):
             text_blob = f"{src.get('title', '')} {src.get('excerpt', '')}"
-            ratings = RATING_PATTERN.findall(text_blob)
+            if not stay_ctx_re.search(text_blob):
+                continue
+            # Only capture explicit platform rating values tied to Google Maps / hostel listings (avoid placement stats like 4/5)
+            ratings = []
+            if re.search(r'(?:google maps|rating|rated|review|hostel|pg|star|★)', text_blob, re.IGNORECASE) and not re.search(r'\bplacement|batch|package|students?\s+out\s+of\b', text_blob, re.IGNORECASE):
+                ratings = RATING_PATTERN.findall(text_blob)
             if ratings:
                 extracted_ratings.extend(ratings)
             if src.get('source_type') == 'review_platform' or ratings or 'review' in text_blob.lower():
@@ -445,7 +452,7 @@ def analyze_scan_results(
                     'title': src.get('title') or 'Listing reviews',
                     'excerpt': _clean_snippet(src.get('excerpt') or '', 280),
                     'source_url': src.get('source_url'),
-                    'rating_mentions': ratings[:3],
+                    'rating_mentions': ratings[:2],
                     'retrieved_at': src.get('retrieved_at'),
                 })
 
@@ -562,7 +569,9 @@ async def synthesize_with_gemini(
         f"'{property_name}' (locality: '{locality or 'Delhi'}', city: '{city}'). Never invent facts, fees, quotes, or ratings not present in the sources.\n"
         f"CRITICAL DISAMBIGUATION RULE: Verify PG/hostel name + address/campus identity strictly. Only include facts, fees, and Reddit quotes that belong to '{property_name}' in '{locality or city}'. "
         "If any source discusses a similarly named hostel at a DIFFERENT institute, city, or address, completely ignore it.\n"
-        "FEE & SOURCE ATTRIBUTION PRIORITY RULE: Use Official PG/hostel websites & verified official PDFs FIRST for fees/charges. When official fees are missing, extract verified fees from RoomNiva/PropJD/Hostel360/Magicbricks/Justdial OR student-reported fees from Reddit chats, and ALWAYS state clearly in `rent_display`, `fee_breakdown`, and `overview_summary` where fees came from (e.g. RoomNiva/PropJD, Official site, or Reddit — not official site). Include floor counts, basement usage if mentioned, and live MCD/DFS government check findings honestly inside `safety_checks` without marking unverified PGs as compliant unless backed by an actual record.\n\n"
+        "FEE & SOURCE ATTRIBUTION PRIORITY RULE: Use Official PG/hostel websites & verified official PDFs FIRST for fees/charges. When official fees are missing, extract verified fees from RoomNiva/PropJD/Hostel360/Magicbricks/Justdial OR student-reported fees from Reddit chats, and ALWAYS state clearly in `rent_display`, `fee_breakdown`, and `overview_summary` where fees came from (e.g. RoomNiva/PropJD, Official site, or Reddit — not official site). Include floor counts, basement usage if mentioned, and live MCD/DFS government check findings honestly inside `safety_checks` without marking unverified PGs as compliant unless backed by an actual record.\n"
+        "ACCURATE REVIEW SUMMARY RULE: NEVER invent or generalize statistics like '4 out of 5 students say...' or fake percentages—describe student consensus accurately (e.g., 'several student reviews mention...'). For on-campus college hostels, mention inside `Fire safety & NOC` that under Delhi Fire Service Rules 2010 (Rules 27, 33, 35), college buildings >9m/3+ storeys require an FSC and standalone hostel blocks need explicit block coverage in the campus FSC or separate clearance.\n"
+        "PAPERWORK & SOURCE CURATION RULE: From `EXTRACTED PDF DOCUMENTS` and `FETCHED SOURCES`, select ONLY up to 6 truly relevant verified PDFs (`curated_documents`) and up to 10 key sources (`curated_sources`) with clear human headings saying what is inside each—skip empty/filler hits, generic placement PDFs, and duplicate directory URLs.\n\n"
         "Return STRICT JSON (no markdown fences) with this exact structure:\n"
         "{\n"
         '  "official_identity": {"official_name": "exact official name found in docs or query", "address": "exact verified street/locality address found", "management": "managing trust/operator if stated"},\n'
@@ -598,7 +607,9 @@ async def synthesize_with_gemini(
         '    "consensus_summary": "2-3 sentences summarizing ONLY Reddit threads specifically about this hostel/college.",\n'
         '    "student_quotes": [{"quote": "extract 2-4 concise real student quotes or paraphrased comments from fetched Reddit text whenever Reddit threads exist (under 220 chars)", "topic": "choose ONE label only: Fees OR Food & Mess OR Rooms & AC OR Wi-Fi & Infra OR Curfew & Rules OR Overall Vibe", "thread_title": "Reddit post title", "source_url": "exact Reddit URL from FETCHED SOURCES"}]\n'
         '  },\n'
-        '  "data_gaps": ["clear bullet items of what could not be verified online"]\n'
+        '  "data_gaps": ["clear bullet items of what could not be verified online"],\n'
+        '  "curated_documents": [{"document_url": "exact pdf URL from EXTRACTED PDF DOCUMENTS", "heading": "short descriptive title of what is in the PDF (e.g. Hostel Fee Circular 2025-26)", "document_type": "Fire safety | Building approval | Official brochure / disclosure | Lodging licence", "summary": "1 concise sentence stating key facts or numbers inside this PDF"}],\n'
+        '  "curated_sources": [{"source_url": "exact URL from FETCHED SOURCES", "heading": "clear label e.g. Official Hostel Portal / MCD Booking Check / RoomNiva PG Listing", "category": "Official Record | Government Check | Listing & Reviews", "summary": "1 sentence explaining what verified information was taken from this link"}]\n'
         "}\n\n"
         f"EXTRACTED PDF DOCUMENTS:\n{chr(10).join(doc_lines) or 'None'}\n\n"
         f"FETCHED SOURCES:\n{chr(10).join(context_blocks)}"
@@ -708,6 +719,50 @@ async def synthesize_with_gemini(
 
     if isinstance(parsed.get('data_gaps'), list) and parsed['data_gaps']:
         merged['data_gaps'] = [str(x) for x in parsed['data_gaps'][:10]]
+
+    known_doc_urls = {str(d.get('document_url') or ''): d for d in documents if d.get('document_url')}
+    if isinstance(parsed.get('curated_documents'), list) and parsed['curated_documents']:
+        cur_docs: list[dict] = []
+        seen_cdu: set[str] = set()
+        for cd in parsed['curated_documents'][:6]:
+            if not isinstance(cd, dict):
+                continue
+            du = str(cd.get('document_url') or '').strip()
+            if du in known_doc_urls and du not in seen_cdu:
+                seen_cdu.add(du)
+                orig = known_doc_urls[du]
+                cur_docs.append({
+                    'document_url': du,
+                    'source_url': orig.get('source_url') or '',
+                    'heading': str(cd.get('heading') or orig.get('title') or 'Verified Document')[:160],
+                    'document_type': str(cd.get('document_type') or orig.get('document_type') or 'Official brochure / disclosure'),
+                    'summary': str(cd.get('summary') or '')[:240],
+                    'retrieved_at': orig.get('retrieved_at'),
+                })
+        if cur_docs:
+            merged['curated_documents'] = cur_docs
+
+    known_src_urls = {str(s.get('source_url') or ''): s for s in sources if s.get('source_url')}
+    if isinstance(parsed.get('curated_sources'), list) and parsed['curated_sources']:
+        cur_srcs: list[dict] = []
+        seen_csu: set[str] = set()
+        for cs in parsed['curated_sources'][:10]:
+            if not isinstance(cs, dict):
+                continue
+            su = str(cs.get('source_url') or '').strip()
+            if su in known_src_urls and su not in seen_csu:
+                seen_csu.add(su)
+                orig = known_src_urls[su]
+                cur_srcs.append({
+                    'source_url': su,
+                    'heading': str(cs.get('heading') or orig.get('title') or 'Verified Source')[:160],
+                    'category': str(cs.get('category') or orig.get('source_type') or 'Web Source'),
+                    'site_name': orig.get('site_name') or '',
+                    'summary': str(cs.get('summary') or orig.get('excerpt') or '')[:220],
+                    'retrieved_at': orig.get('retrieved_at'),
+                })
+        if cur_srcs:
+            merged['curated_sources'] = cur_srcs
 
     merged['google_maps_url'] = google_maps_url
     return merged
