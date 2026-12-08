@@ -2014,10 +2014,15 @@ export function ScanReportPage({
             <div className="tab-panel">
               <div className="clean-tab-header">
                 <div>
-                  <span className="eyebrow">Official website images</span>
+                  <span className="eyebrow">Official &amp; matched images</span>
                   <h2>Hostel photos ({images.length})</h2>
                 </div>
-                <small>Only verified photos from the hostel or college&apos;s official website are shown here (owner and resident photos appear on the property page).</small>
+                <div className="scan-button-row">
+                  <small>Only verified photos from official portals or confirmed listings are shown here.</small>
+                  <Link className="button button-dark button-small" to={`/inspection?scan=${encodeURIComponent(scan.id)}`}>
+                    Inspect photos with AI <ArrowRight size={14} />
+                  </Link>
+                </div>
               </div>
               <HostelGallery images={images} />
             </div>

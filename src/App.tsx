@@ -123,7 +123,7 @@ function ExplorePage({forcedMode}:{forcedMode?:'default'|'paperwork'|'reddit'}={
   const curatedSources=getCuratedSources(scanAnalysis,scanBundle?.sources||[])
   const recordCount=curatedDocs.length+curatedSources.length
   const redditCount=(scanBundle?.sources||[]).filter(s=>s.source_type==='reddit').length
-  return <Shell><div className="container page-container detail-page"><Link to="/explore" className="back-link"><ArrowLeft size={15}/> All stays</Link><div className="detail-heading"><div><div className="eyebrow">{p.locality} · {p.city}</div><h1>{p.name}</h1><p>{p.type} <span>·</span> {p.sharing} sharing <span>·</span> near {p.college||'Delhi campus'}</p></div><div className="detail-price"><strong>{p.rent?money(p.rent):(reportedFee||'Ask for fees')}</strong><span>{p.rent?'per month':reportedFee?'reported fees':'confirm on visit'}</span></div></div>{heroImage?<div className="detail-image"><img src={heroImage} alt={p.name+' official accommodation photo'} /></div>:<div className="detail-image detail-photo-empty"><Building2/><span>No official or owner photo added yet</span></div>}<div className="detail-tabs">{['Overview','Records','Reviews','Photos','Community','Reddit'].map(t=><button type="button" className={tab===t?'active':''} key={t} onClick={()=>setTab(t)}>{t}{t==='Records'&&recordCount>0?` (${recordCount})`:''}{t==='Reddit'&&redditCount>0?` (${redditCount})`:''}</button>)}</div>{tab==='Overview'?<div className="detail-columns"><div><h2>Your future home base?</h2><p>{p.note} {isPreview?'These listing details are sample preview content.':'Listing details combine publisher notes and verified public records.'}</p><h3>Room perks</h3><div className="amenity-row large">{p.amenities.length?p.amenities.map(a=><span key={a}>{a}</span>):<span>No amenities listed</span>}</div>{scanAnalysis&&<AnalysisBreakdown analysis={scanAnalysis} name={p.name} locality={p.locality} city={p.city} googleMapsUrl={scanBundle?.google_maps_url}/>}<div className="callout"><CircleHelp size={19}/><div><strong>Questions for the tour</strong><p>How are deposits handled? Can you see the room and common areas? What exactly is included in the monthly rent?</p></div></div><Link to="/inspection" className="text-link detail-action">Check out photo inspection <ArrowRight size={15}/></Link><Link to={'/report/'+p.id} className="text-link detail-action">Open transparency report <ArrowRight size={15}/></Link></div><aside className="evidence-card"><div className="evidence-icon"><ClipboardCheck size={20}/></div><h3>The context check</h3><p>{isPreview?'This sample listing has not been independently reviewed.':'Available findings, official disclosures, and community answers are organized across the tabs.'}</p><ul>{safetyChecks.length?safetyChecks.map((c:any)=><li key={c.category}><span className={'dot '+(c.status==='records_or_leads_found'?'dot-green':'dot-amber')}/> {c.category} <b>{c.status==='records_or_leads_found'?'Leads found':'Needs check'}</b></li>):<><li><span className="dot dot-amber"/> Government records <b>Needs review</b></li><li><span className="dot dot-amber"/> Photo observations <b>{officialImages.length?`${officialImages.length} official`:'See Photos tab'}</b></li></>}<li><span className="dot dot-amber"/> Resident voices <b>See community</b></li></ul><button type="button" className="button button-outline full-button" style={{marginBottom:'0.6rem'}} onClick={()=>setTab('Community')}>Ask the residents <MessageCircle size={15}/></button><Link className="button button-dark full-button" to={'/verify?property='+p.id}>Check available records <ArrowRight size={15}/></Link></aside></div>:tab==='Records'?<Records property={p} scanDocuments={scanBundle?.documents||[]} scanSources={scanBundle?.sources||[]} scanAnalysis={scanAnalysis} safetyChecks={safetyChecks}/>:tab==='Reviews'?<PropertyReviews property={p}/>:tab==='Photos'?<PropertyPhotos property={p} officialImages={officialImages}/>:tab==='Community'?<Community property={p}/>:<Reddit property={p}/>}</div></Shell>
+  return <Shell><div className="container page-container detail-page"><Link to="/explore" className="back-link"><ArrowLeft size={15}/> All stays</Link><div className="detail-heading"><div><div className="eyebrow">{p.locality} · {p.city}</div><h1>{p.name}</h1><p>{p.type} <span>·</span> {p.sharing} sharing <span>·</span> near {p.college||'Delhi campus'}</p></div><div className="detail-price"><strong>{p.rent?money(p.rent):(reportedFee||'Ask for fees')}</strong><span>{p.rent?'per month':reportedFee?'reported fees':'confirm on visit'}</span></div></div>{heroImage?<div className="detail-image"><img src={heroImage} alt={p.name+' official accommodation photo'} /></div>:<div className="detail-image detail-photo-empty"><Building2/><span>No official or owner photo added yet</span></div>}<div className="detail-tabs">{['Overview','Records','Reviews','Photos','Community','Reddit'].map(t=><button type="button" className={tab===t?'active':''} key={t} onClick={()=>setTab(t)}>{t}{t==='Records'&&recordCount>0?` (${recordCount})`:''}{t==='Reddit'&&redditCount>0?` (${redditCount})`:''}</button>)}</div>{tab==='Overview'?<div className="detail-columns"><div><h2>Your future home base?</h2><p>{p.note} {isPreview?'These listing details are sample preview content.':'Listing details combine publisher notes and verified public records.'}</p><h3>Room perks</h3><div className="amenity-row large">{p.amenities.length?p.amenities.map(a=><span key={a}>{a}</span>):<span>No amenities listed</span>}</div>{scanAnalysis&&<AnalysisBreakdown analysis={scanAnalysis} name={p.name} locality={p.locality} city={p.city} googleMapsUrl={scanBundle?.google_maps_url}/>}<div className="callout"><CircleHelp size={19}/><div><strong>Questions for the tour</strong><p>How are deposits handled? Can you see the room and common areas? What exactly is included in the monthly rent?</p></div></div><Link to={'/inspection?property='+encodeURIComponent(p.id)} className="text-link detail-action">Check out photo inspection <ArrowRight size={15}/></Link><Link to={'/report/'+p.id} className="text-link detail-action">Open transparency report <ArrowRight size={15}/></Link></div><aside className="evidence-card"><div className="evidence-icon"><ClipboardCheck size={20}/></div><h3>The context check</h3><p>{isPreview?'This sample listing has not been independently reviewed.':'Available findings, official disclosures, and community answers are organized across the tabs.'}</p><ul>{safetyChecks.length?safetyChecks.map((c:any)=><li key={c.category}><span className={'dot '+(c.status==='records_or_leads_found'?'dot-green':'dot-amber')}/> {c.category} <b>{c.status==='records_or_leads_found'?'Leads found':'Needs check'}</b></li>):<><li><span className="dot dot-amber"/> Government records <b>Needs review</b></li><li><span className="dot dot-amber"/> Photo observations <b>{officialImages.length?`${officialImages.length} official`:'See Photos tab'}</b></li></>}<li><span className="dot dot-amber"/> Resident voices <b>See community</b></li></ul><button type="button" className="button button-outline full-button" style={{marginBottom:'0.6rem'}} onClick={()=>setTab('Community')}>Ask the residents <MessageCircle size={15}/></button><Link className="button button-dark full-button" to={'/verify?property='+p.id}>Check available records <ArrowRight size={15}/></Link></aside></div>:tab==='Records'?<Records property={p} scanDocuments={scanBundle?.documents||[]} scanSources={scanBundle?.sources||[]} scanAnalysis={scanAnalysis} safetyChecks={safetyChecks}/>:tab==='Reviews'?<PropertyReviews property={p}/>:tab==='Photos'?<PropertyPhotos property={p} officialImages={officialImages}/>:tab==='Community'?<Community property={p}/>:<Reddit property={p}/>}</div></Shell>
 }function Records({property,scanDocuments=[],scanSources=[],scanAnalysis,safetyChecks=[]}:{property:Property;scanDocuments?:ScanDocument[];scanSources?:ScanSource[];scanAnalysis?:ScanAnalysis;safetyChecks?:NonNullable<ScanAnalysis['safety_checks']>}) {
   type RecordItem={id:string;category:string;status:string;description:string;source_type:string;record_date:string|null;retrieved_at:string;evidence_sources:{source_url:string|null;title:string|null}[]}
   const [rows,setRows]=useState<RecordItem[]>([])
@@ -285,17 +285,107 @@ function Community({property}:{property:Property}) {
   }
   return <Shell><div className="container page-container"><PageIntro kicker="Receipts > promises" title="Check a place" sub="Request a source-backed review of public records or submit documents for an authorized reviewer. “Not found” never means “illegal.”"/>{complete?<div className="success-panel"><span className="success-icon"><Check/></span><div><h2>Request received ✨</h2><p>Your request and any uploaded files are saved privately for review.</p><Link className="button button-outline" to="/dashboard">Go to my corner</Link></div></div>:<div className="verify-layout"><form className="form-card" onSubmit={submit}><h2>Tell us which place</h2><p>Choose a listing or enter the building details yourself.</p><label>SafeStay listing<select value={propertyId} onChange={e=>{setPropertyId(e.target.value);const p=listings.find(x=>x.id===e.target.value);if(p){setName(p.name);setCity(p.city);setLocality(p.locality)}}}><option value="">Enter details manually</option>{listings.map(p=><option key={p.id} value={p.id}>{p.name} · {p.locality}, {p.city}</option>)}</select></label><label>PG or hostel name<input required value={name} onChange={e=>setName(e.target.value)} placeholder="e.g. The Olive House"/></label><label>Full address<textarea required rows={3} value={address} onChange={e=>setAddress(e.target.value)} placeholder="Street, building and nearby landmark"/></label><div className="form-two"><label>City<input required value={city} onChange={e=>setCity(e.target.value)} placeholder="City"/></label><label>Area<input required value={locality} onChange={e=>setLocality(e.target.value)} placeholder="Locality"/></label></div><label>Owner name <span className="optional">Optional</span><input value={owner} onChange={e=>setOwner(e.target.value)} placeholder="If known"/></label><label className="upload-field"><FileText size={18}/><span><strong>Add supporting documents</strong><small>PDF, JPG or PNG · max 10 MB each · stored privately</small>{files.length>0&&<small>{files.map(f=>f.name).join(', ')}</small>}</span><input type="file" multiple accept=".pdf,image/jpeg,image/png,image/webp" onChange={e=>setFiles(Array.from(e.target.files||[]))}/></label><button className="button button-dark full-button" disabled={busy}>{busy?'Saving securely…':'Send for review'} <ArrowRight size={16}/></button><p className="form-footnote"><LockKeyhole size={13}/> Keep identity documents and unrelated personal information out of uploads.</p>{message&&<div className="auth-notice" role="status">{message}</div>}</form><aside className="portal-card"><div className="eyebrow">Source check list</div><h2>Receipts, with context.</h2><p>Coverage depends on the authority and available records. These are Delhi examples; use the relevant local authority elsewhere. SafeStay links sources; it never bypasses access controls.</p>{[['Building plan','MCD · Delhi','https://mcdonline.nic.in/portal/mService'],['Notices & orders','MCD · Delhi','https://mcdonline.nic.in/portal/mService'],['Fire safety','Delhi Fire Service','https://dfs.delhi.gov.in/node/13347'],['Property tax','MCD property tax','https://mcdonline.nic.in/ptrmcd/web/citizen/info?moduleCode=PTR'],['Property registration','Delhi Revenue / DORIS','https://revenue.delhi.gov.in/revenue/important-information-regarding-registration-property'],['Court records','eCourts Services','https://services.ecourts.gov.in/ecourtindia_v6/']].map(([a,b,url])=><a className="portal-link" key={a} href={url} target="_blank" rel="noreferrer"><FileSearch size={17}/><span><strong>{a}</strong><small>{b}</small></span><ArrowUpRight size={14}/></a>)}<div className="amber-callout"><span className="dot dot-amber"/>{loading?'Loading listing data…':'No official checks have run for unreviewed listings.'}</div></aside></div>}<div className="status-legend"><h3>What the statuses mean</h3><span><i className="dot dot-green"/> Record found</span><span><i className="dot dot-gray"/> Not found</span><span><i className="dot dot-amber"/> Could not check</span><span><i className="dot dot-blue"/> Needs verification</span></div><p className="disclaimer">{disclaimer}</p></div></Shell>
 }function InspectionPage() {
+  type HostelPhotoItem={id:string;url:string;caption:string;source_group:'uploaded'|'fetched';source_label:string;site_name?:string;source_url?:string}
+  type HostelAnalysis={
+    property_name?:string
+    observation:string
+    building_and_infra?:string
+    explanation:string
+    inspection_checklist?:string[]
+    next_step:string
+    confidence:number|null
+    photos_analyzed?:{id:string;url:string;preview_data_uri?:string;caption:string;source_label:string;source_group:string}[]
+    skipped_photos?:number
+  }
+  type HostelChoice={key:string;label:string;propertyId?:string;scanId?:string}
+  const routerLocation=useLocation()
+  const params=new URLSearchParams(routerLocation.search)
+  const initialProp=params.get('property')||''
+  const initialScan=params.get('scan')||''
+
   const {properties:listings}=useProperties()
   const {user,session}=useAuth()
+  const [scans,setScans]=useState<PublicScan[]>([])
+  const [selectedChoiceKey,setSelectedChoiceKey]=useState(()=>(initialProp?`prop:${initialProp}`:initialScan?`scan:${initialScan}`:''))
+  const [inspectSource,setInspectSource]=useState<'hostel'|'upload'>('hostel')
+  const [hostelPhotos,setHostelPhotos]=useState<HostelPhotoItem[]>([])
+  const [photoCounts,setPhotoCounts]=useState<{uploaded:number;fetched:number}>({uploaded:0,fetched:0})
+  const [photosLoading,setPhotosLoading]=useState(false)
+  const [selectedPhotoUrl,setSelectedPhotoUrl]=useState('')
+
   const [image,setImage]=useState('')
   const [file,setFile]=useState<File|null>(null)
-  const [propertyId,setPropertyId]=useState('')
-  const [category,setCategory]=useState('walls')
+  const [category,setCategory]=useState('building_overview')
   const [consent,setConsent]=useState(false)
-  const [analysis,setAnalysis]=useState<{observation:string;explanation:string;next_step:string;confidence:number|null}|null>(null)
+  const [analysis,setAnalysis]=useState<HostelAnalysis|null>(null)
   const [message,setMessage]=useState('')
   const [busy,setBusy]=useState(false)
+
+  useEffect(()=>{
+    if(!isSupabaseConfigured)return
+    let active=true
+    fetchPublicScans(30).then(rows=>{if(active)setScans(rows)}).catch(()=>{})
+    return()=>{active=false}
+  },[])
+
+  const hostelChoices=useMemo<HostelChoice[]>(()=>{
+    const out:HostelChoice[]=[]
+    const seenPropIds=new Set<string>()
+    for(const p of listings){
+      seenPropIds.add(p.id)
+      const linkedScan=scans.find(s=>s.property_id===p.id)
+      out.push({key:`prop:${p.id}`,label:`${p.name} · ${p.locality}, ${p.city}`,propertyId:p.id,scanId:linkedScan?.id})
+    }
+    for(const s of scans){
+      if(s.property_id&&seenPropIds.has(s.property_id))continue
+      const name=s.analysis?.official_identity?.official_name||s.search_name
+      out.push({key:`scan:${s.id}`,label:`${name} · ${s.search_locality||s.search_city} (researched stay)`,scanId:s.id})
+    }
+    return out
+  },[listings,scans])
+
+  useEffect(()=>{
+    if(selectedChoiceKey&&hostelChoices.some(c=>c.key===selectedChoiceKey))return
+    if(initialProp&&hostelChoices.some(c=>c.key===`prop:${initialProp}`)){setSelectedChoiceKey(`prop:${initialProp}`);return}
+    if(initialScan&&hostelChoices.some(c=>c.key===`scan:${initialScan}`)){setSelectedChoiceKey(`scan:${initialScan}`);return}
+  },[hostelChoices,selectedChoiceKey,initialProp,initialScan])
+
+  const activeChoice=hostelChoices.find(c=>c.key===selectedChoiceKey)||(
+    initialProp?{key:`prop:${initialProp}`,label:'Selected listing',propertyId:initialProp,scanId:initialScan||undefined}:
+    initialScan?{key:`scan:${initialScan}`,label:'Selected stay',scanId:initialScan}:undefined
+  )
+
+  useEffect(()=>{
+    if(!activeChoice?.propertyId&&!activeChoice?.scanId){
+      setHostelPhotos([]);setPhotoCounts({uploaded:0,fetched:0});setSelectedPhotoUrl('');return
+    }
+    let active=true
+    setPhotosLoading(true);setMessage('');setAnalysis(null)
+    const qs=new URLSearchParams()
+    if(activeChoice.propertyId)qs.set('property_id',activeChoice.propertyId)
+    if(activeChoice.scanId)qs.set('scan_id',activeChoice.scanId)
+    fetch(`${base}/api/inspection/hostel-photos?${qs.toString()}`,{
+      headers:session?.access_token?{Authorization:'Bearer '+session.access_token}:undefined,
+    })
+      .then(async r=>{const body=await r.json().catch(()=>({}));if(!r.ok)throw new Error(body.detail||'Could not load hostel photos.');return body})
+      .then(body=>{
+        if(!active)return
+        const list=(body.photos||[]) as HostelPhotoItem[]
+        setHostelPhotos(list)
+        setPhotoCounts({uploaded:body.counts?.uploaded||0,fetched:body.counts?.fetched||0})
+        setSelectedPhotoUrl(list[0]?.url||'')
+      })
+      .catch(err=>{
+        if(!active)return
+        setHostelPhotos([]);setPhotoCounts({uploaded:0,fetched:0});setSelectedPhotoUrl('')
+        setMessage(err instanceof Error?err.message:'Could not load hostel photos.')
+      })
+      .finally(()=>{if(active)setPhotosLoading(false)})
+    return()=>{active=false}
+  },[activeChoice?.propertyId,activeChoice?.scanId,session?.access_token])
+
   useEffect(()=>()=>{if(image.startsWith('blob:'))URL.revokeObjectURL(image)},[image])
+
   function selectPhoto(f?:File) {
     if(!f)return
     setAnalysis(null)
@@ -309,6 +399,37 @@ function Community({property}:{property:Property}) {
     }
     setFile(f);setImage(URL.createObjectURL(f));setMessage('')
   }
+
+  async function analyzeHostel(analyzeAll:boolean) {
+    if(!activeChoice?.propertyId&&!activeChoice?.scanId){setMessage('Choose a hostel or PG first.');return}
+    if(hostelPhotos.length===0){setMessage('No verified uploaded or online photos were found for this hostel yet. Try uploading your own tour photo.');return}
+    if(!consent){setMessage('Please confirm that you understand the photo(s) will be sent to the configured vision provider.');return}
+    setBusy(true);setMessage('')
+    try {
+      const response=await fetch(`${base}/api/inspection/hostel-analyze`,{
+        method:'POST',
+        headers:{
+          'Content-Type':'application/json',
+          ...(session?.access_token?{Authorization:'Bearer '+session.access_token}:{}),
+        },
+        body:JSON.stringify({
+          property_id:activeChoice.propertyId||null,
+          scan_id:activeChoice.scanId||null,
+          category,
+          photo_urls:analyzeAll?[]:(selectedPhotoUrl?[selectedPhotoUrl]:[]),
+        }),
+      })
+      const body=await response.json().catch(()=>({}))
+      if(!response.ok)throw new Error(body.detail||'Gemini vision analysis could not be completed.')
+      setAnalysis(body)
+      const analyzedCount=Array.isArray(body.photos_analyzed)?body.photos_analyzed.length:1
+      setMessage(`Gemini analyzed ${analyzedCount} hostel photo(s). Review the building & inspection summary below.`)
+    } catch(e) {
+      setMessage(e instanceof Error?errMessage(e):'Could not complete hostel photo inspection.')
+    } finally { setBusy(false) }
+  }
+  function errMessage(e:unknown){return e instanceof Error?e.message:'Request failed.'}
+
   async function upload() {
     if(!file)return
     if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>10*1024*1024){setMessage('Choose a JPG, PNG or WebP photo under 10 MB.');return}
@@ -319,7 +440,7 @@ function Community({property}:{property:Property}) {
       const path=user.id+'/'+crypto.randomUUID()+'-'+file.name.replace(/[^a-zA-Z0-9._-]/g,'_')
       const result=await supabase.storage.from('inspection-photos').upload(path,file,{upsert:false,contentType:file.type})
       if(result.error)throw new Error(result.error.message)
-      const record=await supabase.from('photo_inspections').insert({property_id:propertyId||null,storage_path:path,category,submitted_by:user.id,model_status:'unavailable',observation:null,explanation:null,next_step:'Ask a qualified professional to inspect the concern in person.'}).select('id').single()
+      const record=await supabase.from('photo_inspections').insert({property_id:activeChoice?.propertyId||null,storage_path:path,category:category==='building_overview'?'walls':category,submitted_by:user.id,model_status:'unavailable',observation:null,explanation:null,next_step:'Ask a qualified professional to inspect the concern in person.'}).select('id').single()
       if(record.error)throw new Error('Photo stored privately, but the inspection record failed: '+record.error.message)
       const response=await fetch(base+'/api/inspection/'+record.data.id+'/analyze',{method:'POST',headers:session?.access_token?{Authorization:'Bearer '+session.access_token}:{}})
       const body=await response.json().catch(()=>({}))
@@ -330,8 +451,13 @@ function Community({property}:{property:Property}) {
       setMessage(e instanceof Error?e.message:'Could not complete the private photo workflow.')
     } finally { setBusy(false) }
   }
-  const categories=[['walls','Walls'],['ceilings','Ceilings'],['cracks','Visible cracks'],['dampness','Dampness & seepage'],['electrical','Electrical wiring'],['staircases','Staircases'],['emergency_exits','Emergency exits'],['basements','Basements'],['fire_equipment','Fire equipment']]
-  return <Shell><div className="container page-container inspection-page"><PageIntro kicker="Photo check · step by step" title="Zoom in on the details" sub="Pick a photo from your tour, tell us what we’re looking at, then review a preliminary observation. Photos can’t certify whether a building is safe."/><div className="inspection-steps" aria-label="Photo inspection steps"><span className="is-current"><b>01</b> Add a photo</span><i/><span className={file?'is-current':''}><b>02</b> Choose a spot</span><i/><span className={analysis?'is-current':''}><b>03</b> Review clues</span></div><div className="inspection-workspace"><section className="inspection-upload-card"><div className="inspection-card-heading"><span className="inspection-step-number">01</span><div><h2>Start with a room pic</h2><p>Choose a clear photo of one area or feature.</p></div></div><label className={'inspection-drop '+(image?'has-photo':'')}><input type="file" accept="image/jpeg,image/png,image/webp" onChange={e=>{selectPhoto(e.target.files?.[0]);e.currentTarget.value=''}} aria-label="Choose a photo for inspection"/>{image?<><img src={image} alt="Selected property area for visual review"/><span className="photo-change-hint">Choose a different photo</span></>:<><span className="inspection-upload-icon"><Image size={24}/></span><strong>Choose a photo from your tour</strong><small>JPG, PNG or WebP · max 10 MB</small><span className="inspection-browse">Browse photos <ArrowRight size={14}/></span></>}</label>{file&&<div className="inspection-file-meta"><span><strong>{file.name}</strong><small>{(file.size/1024/1024).toFixed(1)} MB · saved to your private inspection</small></span><span className="inspection-file-ok"><Check size={14}/> Ready</span></div>}<div className="inspection-privacy-note"><LockKeyhole size={15}/><p>Skip photos with people, IDs, mail or personal belongings. Your photo stays private to your account.</p></div></section><section className="inspection-info"><div className="inspection-card-heading"><span className="inspection-step-number">02</span><div><h2>What are we zooming in on?</h2><p>Pick the closest match. You can review one area per photo.</p></div></div><div className="inspection-category-grid" role="group" aria-label="Photo inspection category">{categories.map(([value,label])=><button type="button" key={value} className={category===value?'selected':''} aria-pressed={category===value} onClick={()=>{setCategory(value);setAnalysis(null)}}>{label}</button>)}</div><label className="inspection-select">Add this to a stay <span className="optional">Optional</span><select value={propertyId} onChange={e=>setPropertyId(e.target.value)}><option value="">Keep this inspection private to me</option>{listings.map(p=><option value={p.id} key={p.id}>{p.name} · {p.locality}, {p.city}</option>)}</select></label><div className="inspection-ai-note"><Sparkles size={17}/><div><strong>Preliminary visual observations</strong><p>Analysis uses a configured vision provider and may be unavailable. It can describe visible details, but cannot assess hidden damage or structural safety.</p></div></div><label className="inspection-consent"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/> I agree to send this selected photo to SafeStay’s configured vision provider for preliminary visual observations.</label><button className="button button-dark inspection-submit" disabled={!file||!consent||busy} onClick={()=>void upload()}>{busy?'Saving photo & checking…':analysis?'Check another time':'Save photo & review clues'} <ArrowRight size={15}/></button>{message&&<div className={'inspection-feedback '+(analysis?'success':'')} role="status" aria-live="polite">{message}</div>}</section></div>{analysis&&<section className="inspection-results"><div className="inspection-result-heading"><div><span className="eyebrow">03 · Photo review</span><h2>Here’s what showed up.</h2></div><span className="inspection-observation-tag"><Check size={14}/> Preliminary observation</span></div><div className="inspection-result-grid"><div className="inspection-result-photo"><img src={image} alt="Original photo used for this visual inspection"/><span>Original photo · {categories.find(([value])=>value===category)?.[1]}</span></div><div className="inspection-result-copy"><h3>{analysis.observation}</h3><p>{analysis.explanation}</p><div className="inspection-next-step"><strong>Your next step</strong><p>{analysis.next_step}</p></div><small className="inspection-confidence">{analysis.confidence===null?'Confidence isn’t shown: the model does not provide a calibrated confidence score.':`Model-provided confidence: ${Math.round(analysis.confidence*100)}% (not calibrated).`}</small><p className="inspection-result-limit">This is not a structural assessment. A professional should inspect any concern in person.</p></div></div></section>}<div className="inspection-bottom-note"><CircleHelp size={17}/><p><strong>Keep the bigger picture.</strong> A detected crack alone doesn’t mean a building is unsafe, and no visible issues doesn’t mean it’s safe. Ask a qualified professional to inspect concerns in person.</p></div></div></Shell>
+
+  const categories=[['building_overview','Building & infra'],['walls','Walls'],['ceilings','Ceilings'],['cracks','Visible cracks'],['dampness','Dampness & seepage'],['electrical','Electrical wiring'],['staircases','Staircases'],['emergency_exits','Emergency exits'],['basements','Basements'],['fire_equipment','Fire equipment']]
+  const selectedHostelPhoto=hostelPhotos.find(p=>p.url===selectedPhotoUrl)||hostelPhotos[0]
+  const previewSrc=inspectSource==='hostel'?(selectedHostelPhoto?.url||''):image
+  const readyStep2=inspectSource==='hostel'?hostelPhotos.length>0:Boolean(file)
+
+  return <Shell><div className="container page-container inspection-page"><PageIntro kicker="Photo & building check · step by step" title="Zoom in on the details" sub="Choose any hostel or PG to pull photos uploaded on SafeStay and found online, or upload your own tour photo. Gemini summarizes visible building and infra clues for your inspection."/><div className="inspection-steps" aria-label="Photo inspection steps"><span className="is-current"><b>01</b> Choose hostel or photo</span><i/><span className={readyStep2?'is-current':''}><b>02</b> Pick inspection focus</span><i/><span className={analysis?'is-current':''}><b>03</b> Building &amp; infra clues</span></div><div className="inspection-workspace"><section className="inspection-upload-card"><div className="inspection-card-heading"><span className="inspection-step-number">01</span><div><h2>Choose hostel photos or upload</h2><p>Analyze SafeStay uploads + verified online photos together, or upload your own.</p></div></div><div className="inspection-mode-tabs" role="group" aria-label="Photo source mode"><button type="button" className={inspectSource==='hostel'?'selected':''} onClick={()=>{setInspectSource('hostel');setAnalysis(null);setMessage('')}}>Hostel photos (uploaded &amp; online)</button><button type="button" className={inspectSource==='upload'?'selected':''} onClick={()=>{setInspectSource('upload');setAnalysis(null);setMessage('')}}>Upload my own tour photo</button></div>{inspectSource==='hostel'?<><label className="inspection-select">Choose a hostel or PG<select value={selectedChoiceKey} onChange={e=>setSelectedChoiceKey(e.target.value)}><option value="">Select a hostel or PG</option>{hostelChoices.map(c=><option value={c.key} key={c.key}>{c.label}</option>)}</select></label>{activeChoice&&!photosLoading&&<div className="hostel-photo-summary"><span className="hostel-photo-pill uploaded">{photoCounts.uploaded} uploaded (owner / resident / staff)</span><span className="hostel-photo-pill">{photoCounts.fetched} found online</span></div>}{photosLoading?<div className="empty-state compact"><Sparkles/><p>Gathering uploaded &amp; online photos for this stay…</p></div>:selectedHostelPhoto?<><div className="listing-photo-preview"><img src={selectedHostelPhoto.url} alt={selectedHostelPhoto.caption||'Hostel photograph'}/><span>{selectedHostelPhoto.source_label}</span></div>{hostelPhotos.length>1&&<div className="listing-photo-choices" role="group" aria-label="Choose a hostel photo">{hostelPhotos.map((photo,index)=><button type="button" key={photo.id} className={selectedHostelPhoto.url===photo.url?'selected':''} title={photo.source_label+': '+photo.caption} aria-label={'Select hostel photo '+(index+1)} onClick={()=>{setSelectedPhotoUrl(photo.url);setAnalysis(null)}}><img src={photo.url} alt={photo.caption||'Hostel photo '+(index+1)}/></button>)}</div>}</>:activeChoice?<div className="inspection-no-photos">No uploaded or verified online photos are saved for this stay yet. Switch to <strong>Upload my own tour photo</strong> above, or have an owner/resident upload verified photos.</div>:<div className="inspection-no-photos">Select a listed or researched hostel/PG above to view its uploaded and online photos and inspect its building/infrastructure with Gemini.</div>}</>:<label className={'inspection-drop '+(image?'has-photo':'')}><input type="file" accept="image/jpeg,image/png,image/webp" onChange={e=>{selectPhoto(e.target.files?.[0]);e.currentTarget.value=''}} aria-label="Choose a photo for inspection"/>{image?<><img src={image} alt="Selected property area for visual review"/><span className="photo-change-hint">Choose a different photo</span></>:<><span className="inspection-upload-icon"><Image size={24}/></span><strong>Choose a photo from your tour</strong><small>JPG, PNG or WebP · max 10 MB</small><span className="inspection-browse">Browse photos <ArrowRight size={14}/></span></>}</label>}{inspectSource==='upload'&&file&&<div className="inspection-file-meta"><span><strong>{file.name}</strong><small>{(file.size/1024/1024).toFixed(1)} MB · saved to your private inspection</small></span><span className="inspection-file-ok"><Check size={14}/> Ready</span></div>}<div className="inspection-privacy-note"><LockKeyhole size={15}/><p>Photos show surface conditions only. Hidden wiring, structural load, and fire compliance must be checked in person.</p></div></section><section className="inspection-info"><div className="inspection-card-heading"><span className="inspection-step-number">02</span><div><h2>What should Gemini inspect?</h2><p>Pick overall building &amp; infra or zoom in on one structural/safety area.</p></div></div><div className="inspection-category-grid" role="group" aria-label="Photo inspection category">{categories.map(([value,label])=><button type="button" key={value} className={category===value?'selected':''} aria-pressed={category===value} onClick={()=>{setCategory(value);setAnalysis(null)}}>{label}</button>)}</div><div className="inspection-ai-note"><Sparkles size={17}/><div><strong>Gemini Building &amp; Infra Summary</strong><p>Reviews visible exterior storeys, rooms, corridors, ventilation, lighting, wiring, and fire equipment, and suggests what to check on-site.</p></div></div><label className="inspection-consent"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/> I agree to send the selected hostel photo(s) to SafeStay’s configured Gemini Vision provider for preliminary visual observations.</label>{inspectSource==='hostel'?<div className="inspection-action-pair"><button type="button" className="button button-dark inspection-submit" disabled={!hostelPhotos.length||!consent||busy||photosLoading} onClick={()=>void analyzeHostel(true)}>{busy?'Analyzing hostel photos with Gemini…':`Analyze all hostel photos with Gemini (${Math.min(hostelPhotos.length,5)})`} <ArrowRight size={15}/></button>{hostelPhotos.length>1&&<button type="button" className="button button-outline inspection-submit" disabled={!selectedHostelPhoto||!consent||busy||photosLoading} onClick={()=>void analyzeHostel(false)}>Analyze selected photo only <ArrowRight size={14}/></button>}</div>:<button type="button" className="button button-dark inspection-submit" disabled={!file||!consent||busy} onClick={()=>void upload()}>{busy?'Saving photo & checking…':analysis?'Check another time':'Save tour photo & review clues'} <ArrowRight size={15}/></button>}{message&&<div className={'inspection-feedback '+(analysis?'success':'')} role="status" aria-live="polite">{message}</div>}</section></div>{analysis&&(previewSrc||(analysis.photos_analyzed&&analysis.photos_analyzed.length>0))&&<section className="inspection-results"><div className="inspection-result-heading"><div><span className="eyebrow">03 · Gemini inspection summary{analysis.property_name?` · ${analysis.property_name}`:''}</span><h2>Building, infra &amp; inspection notes</h2></div><span className="inspection-observation-tag"><Check size={14}/> Preliminary observation</span></div><div className="inspection-result-grid"><div><div className="inspection-result-photo"><img src={analysis.photos_analyzed?.[0]?.preview_data_uri||analysis.photos_analyzed?.[0]?.url||previewSrc} alt="Analyzed hostel photo"/><span>{analysis.photos_analyzed?.[0]?.source_label||'Reviewed photo'} · {categories.find(([value])=>value===category)?.[1]}</span></div>{analysis.photos_analyzed&&analysis.photos_analyzed.length>1&&<div className="inspection-analyzed-strip">{analysis.photos_analyzed.map(p=><div className="inspection-analyzed-chip" key={p.id}><img src={p.preview_data_uri||p.url} alt={p.caption}/><span>{p.source_label}</span></div>)}</div>}</div><div className="inspection-result-copy"><h3>{analysis.observation}</h3>{analysis.building_and_infra&&<div className="inspection-infra-box"><strong>Building &amp; infrastructure takeaways</strong><p>{analysis.building_and_infra}</p></div>}<p>{analysis.explanation}</p>{analysis.inspection_checklist&&analysis.inspection_checklist.length>0&&<div className="inspection-checklist"><strong>What to verify during your in-person inspection</strong><ul>{analysis.inspection_checklist.map(item=><li key={item}>{item}</li>)}</ul></div>}<div className="inspection-next-step"><strong>Recommended next step</strong><p>{analysis.next_step}</p></div><small className="inspection-confidence">{analysis.confidence===null?'Confidence isn’t shown: visual models do not provide calibrated structural confidence scores.':`Model-provided score: ${Math.round(analysis.confidence*100)}% (not calibrated).`}</small><p className="inspection-result-limit">This is not a structural or fire safety certification. Ask a qualified professional or inspect the building physically before booking.</p></div></div></section>}<div className="inspection-bottom-note"><CircleHelp size={17}/><p><strong>Keep the bigger picture.</strong> Good lighting or clean paint in photos doesn’t prove building approval or fire safety, and visible wear alone isn’t a structural verdict. Always verify in person.</p></div></div></Shell>
 }function ReportPage() {
   const {id=''}=useParams()
   const {properties:listings,isPreview}=useProperties()
