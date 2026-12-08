@@ -12,11 +12,18 @@ from supabase import Client
 
 from app.config import get_settings
 from app.db import get_user_db
+from app.services.gov_compliance import run_gov_compliance_checks
 from app.services.pdf_verifier import is_junk_pdf_candidate, verify_candidate_pdfs
 from app.services.scan_analyzer import (
     analyze_scan_results,
     is_useful_photo_url,
     synthesize_with_gemini,
+)
+from app.services.web_research import (
+    ddg_search,
+    direct_fetch_pages,
+    hop1_entity_planner,
+    reddit_json_search,
 )
 
 router = APIRouter(prefix='/sources', tags=['web sources'])
@@ -30,6 +37,8 @@ MAX_FETCH_URLS = 11
 TRUSTED_PORTAL_HOSTS = (
     'justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.',
     'collegedunia.', 'shiksha.', 'sulekha.', 'zollege.',
+    'hostel360.in', 'roomniva.com', 'propjd.com', 'magicpin.in',
+    'yappe.in', 'cofynd.com', 'your-space.in', 'zolostays.com', 'stanzaliving.com',
 )
 GOV_REGULATORY_SUFFIXES = ('.gov.in', '.nic.in', '.delhi.gov.in')
 
@@ -84,6 +93,7 @@ OTHER_COLLEGE_PHOTO_TOKENS = (
     'header-image', 'home-banners', 'ico-skip', 'screenreader', '/themes/',
     'emblem', 'ashoka', 'satyamev', 'ministry', 'seal', 'digital-india', 'digitalindia',
     'azadi', 'swachh', 'swatch', 'mygov', 'gov_logo', 'gov-logo', 'nic.png', 'india-gov', 'g20',
+    '/faculty/', '/staff/', '/place/small/', '/_next/image', '/blog/', '/static/img/team/', 'share-default',
 )
 
 
@@ -163,6 +173,8 @@ def _source_type(url: str) -> str:
         'tripadvisor.', 'justdial.', 'mouthshut.', 'magicbricks.', '99acres.',
         'booking.com', 'hostelworld.', 'agoda.', 'goibibo.', 'makemytrip.',
         'trustpilot.', 'housing.com', 'facebook.com', 'yelp.', 'sulekha.', 'nobroker.',
+        'hostel360.in', 'roomniva.com', 'propjd.com', 'magicpin.in', 'yappe.in', 'cofynd.com',
+        'your-space.in', 'zolostays.com', 'stanzaliving.com',
         'shiksha.', 'collegedunia.', 'zollege.', 'collegebatch.', 'careers360.',
         'getmyuni.', 'collegepravesh.', 'sarvgyan.', 'jagranjosh.', 'vidyavision.',
         'universitykart.', 'admissionindia.', 'ambitionbox.', 'glassdoor.', 'quora.',
@@ -343,10 +355,15 @@ def _assess_name_address_match(
     addr_hits = sum(1 for tok in addr_tokens if re.search(rf'\b{re.escape(tok)}\b', full_blob))
     city_hit = bool(city_lower and re.search(rf'\b{re.escape(city_lower)}\b', full_blob))
 
+    host = (urlparse(url).hostname or '').lower()
+    if any(b in host for b in ('springer.com', 'researchgate.net', 'academia.edu', 'arxiv.org', 'ieee.org', 'sciencedirect.com')):
+        return False, 'unreviewed'
+    if any(j in url_title for j in ('applicant_user_manual', 'martyrs', 'citizen charter', 'holiday')):
+        return False, 'unreviewed'
+
     if name_hits < req_name:
-        # Allow official government registry hits matching locality/address
-        host = (urlparse(url).hostname or '').lower()
-        if any(host.endswith(s) for s in GOV_REGULATORY_SUFFIXES) and (addr_hits >= 1 or city_hit):
+        # Allow official government registry hits ONLY if locality/street address matches (never generic Delhi homepages)
+        if any(host.endswith(s) for s in GOV_REGULATORY_SUFFIXES) and addr_hits >= 1:
             return True, 'possible_match'
         return False, 'unreviewed'
 
@@ -383,15 +400,21 @@ def _is_relevant_reddit(name: str, item: dict, locality: str = '', address: str 
             return True
         return any(w in blob for w in ('hostel', 'pg', 'fee', 'fees', 'mess', 'room', 'allotment', 'curfew', 'infra'))
 
-    # Private PG / Guest House: match PG name + (locality/address OR PG accommodation terms)
-    expanded = _core_tokens(name)
-    name_hits = sum(1 for tok in expanded if re.search(rf'\b{re.escape(tok)}\b', blob))
-    loc_tokens = [w for w in re.findall(r'[a-zA-Z0-9]+', f'{address} {locality} {city}'.lower()) if len(w) >= 3 and w not in STOP_TOKENS]
+    # Private PG / Guest House: strictly reject off-topic gaming/anime/book threads and cross-locality matches
+    if any(off in blob for off in ('masfandom', 'ddlc', 'doki', 'moinka', 'anime', 'character', 'fms delhi', 'suggestmeabook', 'thrillers')):
+        return False
+    loc_words = set(re.findall(r'[a-zA-Z0-9]+', f'{address} {locality}'.lower()))
+    brand_tokens = [tok for tok in _core_tokens(name) if len(tok) >= 3 and tok not in loc_words]
+    if not brand_tokens:
+        brand_tokens = _core_tokens(name)
+    brand_hits = sum(1 for tok in brand_tokens if re.search(rf'\b{re.escape(tok)}\b', blob))
+    loc_tokens = [w for w in loc_words if len(w) >= 4 and w not in STOP_TOKENS]
     loc_hit = any(re.search(rf'\b{re.escape(t)}\b', blob) for t in loc_tokens)
-    pg_ctx = any(w in blob for w in ('pg', 'hostel', 'rent', 'fee', 'fees', 'mess', 'room', 'stay', 'review', 'coliving'))
-    if name_hits >= 1 and (loc_hit or pg_ctx):
+    pg_ctx = any(w in blob for w in ('paying guest', 'girls pg', 'boys pg', 'hostel', 'pg near', 'pg in ', 'coliving', 'co-living', 'warden', 'curfew', 'rent'))
+    # Require brand name match + accommodation context (or locality + accommodation context)
+    if brand_hits >= 1 and pg_ctx and (loc_hit or brand_hits >= min(2, len(brand_tokens))):
         return True
-    return name_hits >= min(2, len(raw_tokens))
+    return False
 
 
 def _build_search_queries(name: str, address: str, locality: str, city: str) -> list[tuple[str, str]]:
@@ -425,31 +448,27 @@ def _build_search_queries(name: str, address: str, locality: str, city: str) -> 
 
     official_sites = [d for inst in sorted(target_insts) for d in OFFICIAL_DOMAINS.get(inst, ())]
     if official_sites:
-        site_filter = ' OR '.join(f'site:{d}' for d in official_sites[:3])
-        inst_terms = ' OR '.join(
-            [f'"{inst.upper()}"' for inst in sorted(target_insts)] + alias_parts[:2]
-        )
-        dfs_terms = ' OR '.join(dict.fromkeys([f'"{name}"', *(alias_parts[:1]), *(f'"{inst.upper()}"' for inst in sorted(target_insts))]))
+        inst_upper = next(iter(sorted(target_insts))).upper()
+        primary_site = official_sites[0]
+        alt_site = official_sites[1] if len(official_sites) > 1 else primary_site
         queries = [
-            (f'({site_filter}) ("hostel" OR "kaveri" OR "krishna" OR "pratap") ("fee" OR "fees" OR "bulletin" OR "charges" OR "allotment" OR "notice")', 'official'),
-            (f'({site_filter}) ("mandatory disclosure" OR "AQAR" OR "fire" OR "sanctioned building plan" OR "fire safety")', 'official'),
-            (f'({inst_terms}) {locality or city} ("Fire NOC" OR "Fire Safety" OR "Sanctioned Building Plan" OR "Mandatory Disclosure" OR "Information Bulletin") filetype:pdf', 'official'),
-            (f'site:dfs.delhi.gov.in ({dfs_terms})', 'official'),
-            (f'(site:justdial.com OR site:collegedunia.com OR site:shiksha.com) "{name}" {alias_hint} {area} hostel fees reviews photos', 'review_platform'),
-            (f'site:reddit.com ({reddit_terms}) hostel OR PG OR room OR mess OR curfew OR review', 'reddit'),
-            (f'site:reddit.com ({reddit_terms}) (hostel fees OR mess fees OR annual fee OR total fee)', 'reddit'),
+            (f'site:{primary_site} hostel fee structure rules notice', 'official'),
+            (f'site:{alt_site} hostel fee notice', 'official'),
+            (f'site:{primary_site} mandatory disclosure fire safety building', 'official'),
+            (f'"{name}" {area} hostel fee structure allotment fire NOC', 'official'),
+            (f'"{name}" {area} hostel fees reviews photos collegedunia shiksha', 'review_platform'),
+            (f'site:reddit.com ("{name}" OR "{inst_upper}") hostel fees mess rooms review', 'reddit'),
         ]
         return queries
 
-    # Private PG / Guest House queries: Priority 1 Official site, 2 Justdial/portals with address, 3 Delhi compliance sites, 4 Reddit
+    # Private PG / Guest House queries: clean syntax that returns rich hits on BOTH ddgs and TinyFish Search
     queries = [
-        (f'"{name}" {addr_area} official website OR rooms OR rent OR fees OR rules', 'property_site'),
-        (f'(site:justdial.com OR site:magicbricks.com OR site:nobroker.in OR site:housing.com OR site:99acres.com) "{name}" {area} fees reviews photos address', 'review_platform'),
-        (f'site:dfs.delhi.gov.in ("{name}" OR "{address or locality or city}")', 'official'),
-        (f'(site:mcdonline.nic.in OR site:mcd.gov.in) ("{name}" OR "{locality or city}") ("lodging" OR "building" OR "trade licence" OR "fire")', 'official'),
-        (f'{identity} ("Fire NOC" OR "Fire Safety Certificate" OR "Building Plan" OR "FSSAI") filetype:pdf', 'official'),
-        (f'site:reddit.com ({reddit_terms}) (PG OR hostel OR rent OR fees OR mess OR review)', 'reddit'),
-        (f'site:reddit.com ("{name}" OR "{locality or city}") ("{name}" OR PG) (fees OR rent OR food OR owner OR security)', 'reddit'),
+        (f'{name} {area} PG hostel address rent rooms', 'property_site'),
+        (f'{name} {area} hostel360 roomniva magicpin propjd fees', 'review_platform'),
+        (f'site:justdial.com {name} {locality or city}', 'review_platform'),
+        (f'{name} {city} reviews photos magicbricks nobroker housing', 'review_platform'),
+        (f'"{name}" {locality or city} "Fire NOC" OR "MCD" OR "sealing" OR "High Court"', 'official'),
+        (f'site:reddit.com "{name}" {locality or city} PG hostel', 'reddit'),
     ]
     return queries
 
@@ -590,76 +609,122 @@ async def _search(client: httpx.AsyncClient, api_key: str, query: str) -> list[d
 
 async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_row: dict) -> None:
     settings = get_settings()
-    if not settings.tinyfish_api_key:
-        db.table('property_scans').update({
-            'status': 'failed',
-            'error_summary': 'TinyFish API key is not configured on the backend.',
-            'completed_at': datetime.now(timezone.utc).isoformat(),
-        }).eq('id', scan_id).execute()
-        return
-
     name = (property_row.get('name') or property_row.get('search_name') or '').strip()
     address = (property_row.get('address') or property_row.get('search_address') or '').strip()
     locality = (property_row.get('locality') or property_row.get('search_locality') or '').strip()
     city = (property_row.get('city') or property_row.get('search_city') or 'Delhi').strip() or 'Delhi'
     gmaps = _google_maps_url(name, address, locality, city)
     queries = _build_search_queries(name, address, locality, city)
+    target_insts = _detect_target_institutes(name, locality)
+
+    def _ingest_search_items(
+        entries: dict[str, dict],
+        query: str,
+        preferred_type: str,
+        items: list[dict],
+        active_addr: str = '',
+    ) -> list[str]:
+        added_urls: list[str] = []
+        addr_hint = active_addr or address
+        for item in items:
+            url = _result_url(item)
+            if not url:
+                continue
+            kind = _source_type(url)
+            if kind == 'google':
+                continue
+            raw_title = str(item.get('title') or '')
+            raw_snippet = str(item.get('snippet') or item.get('description') or '')
+            if kind == 'reddit':
+                if not _is_relevant_reddit(name, item, locality, addr_hint, city):
+                    continue
+                src_match_status = 'possible_match'
+            else:
+                ok, src_match_status = _assess_name_address_match(name, addr_hint, locality, city, url, raw_title, raw_snippet)
+                if not ok:
+                    continue
+            host_lower = (urlparse(url).hostname or '').lower()
+            is_trusted_portal = any(p in host_lower for p in TRUSTED_PORTAL_HOSTS)
+            name_tokens_for_host = [t for t in _core_tokens(name) if len(t) >= 4]
+            is_own_domain = bool(name_tokens_for_host and any(t in host_lower for t in name_tokens_for_host))
+            if kind == 'other' and preferred_type in ('property_site', 'review_platform'):
+                if not is_trusted_portal and not is_own_domain and src_match_status != 'confirmed_match':
+                    continue
+            resolved_type = preferred_type if kind == 'other' and preferred_type in ('property_site', 'review_platform') else kind
+            if url not in entries:
+                entries[url] = {
+                    'url': url,
+                    'title': raw_title[:300] or 'Untitled result',
+                    'excerpt': raw_snippet[:1000],
+                    'full_text': '',
+                    'site_name': str(item.get('site_name') or urlparse(url).hostname or '')[:200],
+                    'source_type': resolved_type,
+                    'match_status': src_match_status,
+                    'search_query': query[:500],
+                    'pdf_url': _safe_http_url(item.get('pdf_url')),
+                    'retrieved_at': datetime.now(timezone.utc).isoformat(),
+                    'image_urls': [],
+                }
+                added_urls.append(url)
+        return added_urls
 
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(28.0, connect=6.0), follow_redirects=True) as client:
-            # Stage 1 (~3-6s): Parallel TinyFish Search
-            search_results = await asyncio.gather(
-                *(_search(client, settings.tinyfish_api_key, query) for query, _ in queries),
-                return_exceptions=True,
+            # HOP 1 (~4-6s): Hybrid free DuckDuckGo + TinyFish Search across ALL clean queries + Reddit JSON search -> Gemini Entity Planner
+            ddg_queries = queries
+            tf_coros = (
+                [_search(client, settings.tinyfish_api_key, q) for q, _ in queries]
+                if settings.tinyfish_api_key
+                else []
             )
+            ddg_coros = [asyncio.to_thread(ddg_search, q, 8) for q, _ in ddg_queries]
+            reddit_coro = reddit_json_search(client, f'"{name}" {locality or city} PG hostel')
+
+            hop1_batches = await asyncio.gather(*tf_coros, *ddg_coros, reddit_coro, return_exceptions=True)
+            tf_count = len(tf_coros)
+            ddg_count = len(ddg_coros)
+            tf_results = hop1_batches[:tf_count]
+            ddg_results = hop1_batches[tf_count:tf_count + ddg_count]
+            red_hits = hop1_batches[-1] if not isinstance(hop1_batches[-1], Exception) else []
+
             entries: dict[str, dict] = {}
             failures = 0
-            for (query, preferred_type), result in zip(queries, search_results):
+            for (query, preferred_type), result in zip(queries, tf_results):
                 if isinstance(result, Exception):
                     failures += 1
                     continue
-                for item in result:
-                    url = _result_url(item)
-                    if not url:
-                        continue
-                    kind = _source_type(url)
-                    if kind == 'google':
-                        continue
-                    raw_title = str(item.get('title') or '')
-                    raw_snippet = str(item.get('snippet') or item.get('description') or '')
-                    if kind == 'reddit':
-                        if not _is_relevant_reddit(name, item, locality, address, city):
-                            continue
-                        src_match_status = 'possible_match'
-                    else:
-                        ok, src_match_status = _assess_name_address_match(name, address, locality, city, url, raw_title, raw_snippet)
-                        if not ok:
-                            continue
-                    host_lower = (urlparse(url).hostname or '').lower()
-                    is_trusted_portal = any(p in host_lower for p in TRUSTED_PORTAL_HOSTS)
-                    name_tokens_for_host = [t for t in _core_tokens(name) if len(t) >= 4]
-                    is_own_domain = bool(name_tokens_for_host and any(t in host_lower for t in name_tokens_for_host))
-                    # Drop random unrelated blogs/websites unless Name+Address matched or it's an official/trusted portal
-                    if kind == 'other' and preferred_type in ('property_site', 'review_platform'):
-                        if not is_trusted_portal and not is_own_domain and src_match_status != 'confirmed_match':
-                            continue
-                    resolved_type = preferred_type if kind == 'other' and preferred_type in ('property_site', 'review_platform') else kind
-                    if url not in entries:
-                        entries[url] = {
-                            'url': url,
-                            'title': str(item.get('title') or 'Untitled result')[:300],
-                            'excerpt': str(item.get('snippet') or item.get('description') or '')[:1000],
-                            'full_text': '',
-                            'site_name': str(item.get('site_name') or urlparse(url).hostname or '')[:200],
-                            'source_type': resolved_type,
-                            'match_status': src_match_status,
-                            'search_query': query[:500],
-                            'pdf_url': _safe_http_url(item.get('pdf_url')),
-                            'retrieved_at': datetime.now(timezone.utc).isoformat(),
-                            'image_urls': [],
-                        }
+                _ingest_search_items(entries, query, preferred_type, result)
+            for (query, preferred_type), result in zip(ddg_queries, ddg_results):
+                if not isinstance(result, Exception):
+                    _ingest_search_items(entries, query, preferred_type, result)
+            if isinstance(red_hits, list) and red_hits:
+                _ingest_search_items(entries, f'reddit_json:{name}', 'reddit', red_hits)
 
-            # Persist Stage 1 sources immediately (PDFs wait for Stage 2 pypdf verification so no junk forms save!)
+            # Gemini Hop-1 Entity & Address Resolution (~1.5s)
+            raw_candidates = [
+                {'url': e['url'], 'title': e['title'], 'snippet': e['excerpt']}
+                for e in list(entries.values())[:20]
+            ]
+            plan = await hop1_entity_planner(name, address, locality, city, raw_candidates)
+            canon_name = plan.get('canonical_name') or name
+            exact_address = plan.get('exact_address') or address
+            official_website = _safe_http_url(plan.get('official_website'))
+            if official_website and official_website not in entries:
+                entries[official_website] = {
+                    'url': official_website,
+                    'title': f'{canon_name} — Official Website'[:300],
+                    'excerpt': f'Resolved official portal for {canon_name} ({exact_address or locality}).',
+                    'full_text': '',
+                    'site_name': (urlparse(official_website).hostname or '')[:200],
+                    'source_type': 'official' if target_insts else 'property_site',
+                    'match_status': 'confirmed_match',
+                    'search_query': 'hop1_official_site',
+                    'pdf_url': None,
+                    'retrieved_at': datetime.now(timezone.utc).isoformat(),
+                    'image_urls': [],
+                }
+
+            # Persist Hop-1 sources immediately so the UI shows discovery progress
             source_for_url: dict[str, str] = {}
             inserted_sources: list[dict] = []
             for item in entries.values():
@@ -681,18 +746,18 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                     source_for_url[item['url']] = saved[0]['id']
                 inserted_sources.append({**row, 'full_text': ''})
 
-            stage1_docs: list[dict] = []
             stage1_analysis = analyze_scan_results(
-                name, locality, city, inserted_sources, stage1_docs, gmaps, stage='fetching',
+                canon_name, locality, city, inserted_sources, [], gmaps, stage='fetching',
             )
+            if exact_address:
+                stage1_analysis.setdefault('official_identity', {})['address'] = exact_address
             db.table('property_scans').update({
                 'sources_found': len(entries),
                 'documents_found': 0,
                 'analysis': stage1_analysis,
             }).eq('id', scan_id).execute()
 
-            # Stage 2 (~8-14s): Balanced fetch across official pages, fee/disclosure PDFs, reviews & Reddit in parallel chunks.
-            target_insts = _detect_target_institutes(name, locality)
+            # HOP 2 (~6-10s): Prioritize unblocked PG portals, official pages, Hop-2 address follow-ups & LIVE MCD/DFS govt checks!
             buckets: dict[str, list[str]] = {'official': [], 'property_site': [], 'review_platform': [], 'reddit': [], 'other': []}
             for url, entry in entries.items():
                 buckets.setdefault(entry['source_type'], buckets['other']).append(url)
@@ -703,40 +768,46 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
 
             legacy_skip = ('ece.php', 'mechanical.php', 'itservices.php', 'tenders.php', 'rti.php', 'option=com_content', 'managementdept.php')
             official_clean = [u for u in buckets['official'] if not any(tok in u.lower() for tok in legacy_skip)] or buckets['official']
-
             fee_official = [
                 u for u in official_clean
                 if any(k in _blob(u) for k in ('fee', 'fees', 'charge', 'bulletin', 'hostel', 'allotment', 'kaveri', 'krishna', 'pratap', 'mahendra'))
             ]
-            fee_official.sort(key=lambda u: (0 if any(k in _blob(u) for k in ('fee', 'bulletin', 'charges', 'annual-fee')) else 1, 0 if any(k in u.lower() for k in OFFICIAL_DOMAINS.get(next(iter(target_insts), ''), ())) else 1))
-
             safety_official = [
                 u for u in official_clean
-                if any(k in _blob(u) for k in ('mandatory', 'disclosure', 'fire', 'building', 'dfs.delhi', 'aqar', 'sanctioned', 'noc'))
+                if any(k in _blob(u) for k in ('mandatory', 'disclosure', 'fire', 'building', 'dfs.delhi', 'mcdonline', 'aqar', 'sanctioned', 'noc'))
             ]
             html_official = [
                 u for u in official_clean
                 if not _looks_like_pdf(u) and any(k in _blob(u) for k in ('hostel', 'campus', 'gallery', 'infra', 'raja-mahendra', 'welcome', 'igdtuw', 'msijanakpuri'))
             ]
-            html_official.sort(key=lambda u: 0 if any(k in u.lower() for k in ('hostel', 'pratap', 'kaveri', 'gallery')) else 1)
-
-            buckets['property_site'].sort(key=lambda u: 0 if any(k in _blob(u) for k in ('hostel', 'fee', 'facility', 'campus')) else 1)
-            buckets['reddit'].sort(key=lambda u: 0 if any(k in _blob(u) for k in ('fee', 'fees', 'mess', 'review', 'kaveri', 'pratap')) else 1)
+            rich_dir_hosts = ('hostel360.in', 'roomniva.com', 'propjd.com', 'magicpin.in', 'yappe.in', 'cofynd.com', 'your-space.in')
+            buckets['review_platform'].sort(
+                key=lambda u: (0 if any(h in u.lower() for h in rich_dir_hosts) else 1, 0 if entries[u].get('match_status') == 'confirmed_match' else 1)
+            )
+            buckets['property_site'].sort(key=lambda u: 0 if any(k in _blob(u) for k in ('hostel', 'fee', 'facility', 'campus', 'kamla', 'delhi')) else 1)
 
             fetch_urls: list[str] = []
-            for u in html_official[:2] + fee_official[:2] + safety_official[:2] + official_clean[:2] + buckets['property_site'][:1] + buckets['review_platform'][:1] + buckets['reddit'][:3]:
+            for u in (
+                (plan.get('urls_to_fetch') or [])
+                + ([official_website] if official_website else [])
+                + html_official[:2]
+                + fee_official[:2]
+                + safety_official[:2]
+                + buckets['review_platform'][:5]
+                + buckets['property_site'][:2]
+                + buckets['reddit'][:3]
+            ):
                 if len(fetch_urls) >= MAX_FETCH_URLS:
                     break
-                if u not in fetch_urls:
+                if u and u in entries and 'justdial.com' not in u.lower() and u not in fetch_urls:
                     fetch_urls.append(u)
-            for b in (buckets['reddit'], official_clean, buckets['review_platform'], buckets['property_site'], buckets['other']):
+            for b in (buckets['review_platform'], official_clean, buckets['property_site'], buckets['reddit'], buckets['other']):
                 for u in b:
                     if len(fetch_urls) >= MAX_FETCH_URLS:
                         break
-                    if u not in fetch_urls:
+                    if 'justdial.com' not in u.lower() and u not in fetch_urls:
                         fetch_urls.append(u)
 
-            # Ensure the institute's primary official portal is included if no official photo page is in fetch_urls yet
             extra_photo_probe_urls: list[str] = []
             for inst in sorted(target_insts):
                 doms = OFFICIAL_DOMAINS.get(inst, ())
@@ -758,9 +829,97 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                         }
                         break
 
+            # Run Direct Chrome-TLS Structured Extraction + Live MCD/DFS Govt Checks + Hop-2 queries concurrently!
+            street_hint = exact_address.split(',')[0].strip() if exact_address else ''
+            hop2_qs: list[tuple[str, str]] = []
+            for hq in (plan.get('hop2_queries') or [])[:2]:
+                hop2_qs.append((hq, 'review_platform'))
+            if canon_name and street_hint:
+                hop2_qs.append((f'site:reddit.com "{canon_name}" OR "{street_hint}"', 'reddit'))
+
+            all_to_fetch = (fetch_urls + extra_photo_probe_urls)[:12]
+            direct_task = direct_fetch_pages(all_to_fetch)
+            gov_task = run_gov_compliance_checks(canon_name, exact_address, locality, city)
+            hop2_search_tasks = [asyncio.to_thread(ddg_search, q, 5) for q, _ in hop2_qs]
+
+            hop2_out = await asyncio.gather(direct_task, gov_task, *hop2_search_tasks, return_exceptions=True)
+            direct_pages = hop2_out[0] if isinstance(hop2_out[0], dict) else {}
+            gov_res = hop2_out[1] if isinstance(hop2_out[1], dict) else {'mcd_check': {}, 'dfs_check': {}, 'source_records': [], 'candidate_pdfs': []}
+
+            # Ingest any new Hop-2 hits (especially Reddit/address follow-ups)
+            hop2_extra_urls: list[str] = []
+            for (hq, ptype), hres in zip(hop2_qs, hop2_out[2:]):
+                if isinstance(hres, list):
+                    for nu in _ingest_search_items(entries, hq, ptype, hres, exact_address):
+                        if 'justdial.com' not in nu.lower() and not _looks_like_pdf(nu) and len(hop2_extra_urls) < 3:
+                            hop2_extra_urls.append(nu)
+                        row = {
+                            'property_id': property_id,
+                            'scan_id': scan_id,
+                            'source_type': entries[nu]['source_type'],
+                            'site_name': entries[nu]['site_name'],
+                            'title': entries[nu]['title'],
+                            'source_url': nu,
+                            'excerpt': entries[nu]['excerpt'],
+                            'search_query': hq[:500],
+                            'match_status': entries[nu].get('match_status') or 'unreviewed',
+                            'retrieved_at': entries[nu]['retrieved_at'],
+                            'metadata': {'fetched': False, 'image_urls': []},
+                        }
+                        try:
+                            saved = db.table('property_sources').insert(row).execute().data
+                            if saved:
+                                source_for_url[nu] = saved[0]['id']
+                        except Exception:
+                            pass
+
+            # Persist live MCD/DFS government verification sources into entries + DB
+            for gsrc in gov_res.get('source_records') or []:
+                gurl = gsrc['source_url']
+                entries[gurl] = {
+                    'url': gurl,
+                    'title': gsrc['title'],
+                    'excerpt': gsrc['excerpt'],
+                    'full_text': gsrc['full_text'],
+                    'site_name': gsrc['site_name'],
+                    'source_type': 'official',
+                    'match_status': 'confirmed_match',
+                    'search_query': 'live_delhi_govt_check',
+                    'pdf_url': None,
+                    'retrieved_at': datetime.now(timezone.utc).isoformat(),
+                    'image_urls': [],
+                    'metadata': gsrc.get('metadata') or {},
+                }
+                try:
+                    saved = db.table('property_sources').insert({
+                        'property_id': property_id,
+                        'scan_id': scan_id,
+                        'source_type': 'official',
+                        'site_name': gsrc['site_name'],
+                        'title': gsrc['title'],
+                        'source_url': gurl,
+                        'excerpt': gsrc['excerpt'],
+                        'search_query': 'live_delhi_govt_check',
+                        'match_status': 'confirmed_match',
+                        'retrieved_at': datetime.now(timezone.utc).isoformat(),
+                        'metadata': gsrc.get('metadata') or {},
+                    }).execute().data
+                    if saved:
+                        source_for_url[gurl] = saved[0]['id']
+                except Exception:
+                    pass
+
+            # TinyFish Fetch ONLY on non-Justdial URLs where Chrome-TLS didn't yield rich body text (e.g. JS SPAs or Reddit threads)
+            remaining_for_tf = [
+                u for u in (all_to_fetch + hop2_extra_urls)
+                if u not in direct_pages
+                and not _looks_like_pdf(u)
+                and 'justdial.com' not in u.lower()
+            ][:6]
+
             async def _fetch_chunk(chunk_urls: list[str]) -> list[dict]:
                 nonlocal failures
-                if not chunk_urls:
+                if not chunk_urls or not settings.tinyfish_api_key:
                     return []
                 try:
                     response = await client.post(
@@ -771,7 +930,7 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                             'format': 'markdown',
                             'links': True,
                             'image_links': True,
-                            'purpose': 'Extract PG/hostel fees, fire safety, building plan, food quality, rules, official PDFs, and official hostel images.',
+                            'purpose': 'Extract PG/hostel fees, fire safety, building plan, food quality, rules, official PDFs, and hostel images.',
                             'per_url_timeout_ms': 8500,
                             'ttl': 0,
                         },
@@ -779,19 +938,33 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                     )
                     response.raise_for_status()
                     body = response.json()
-                    failures += len(body.get('errors') or [])
                     return body.get('results') or []
                 except httpx.HTTPError:
                     failures += len(chunk_urls)
                     return []
 
-            all_to_fetch = (fetch_urls + extra_photo_probe_urls)[:12]
-            chunks = [all_to_fetch[i:i + 3] for i in range(0, len(all_to_fetch), 3)]
-            chunk_batches = await asyncio.gather(*(_fetch_chunk(c) for c in chunks))
-            fetch_results: list[dict] = [item for batch in chunk_batches for item in batch]
+            tf_chunks = [remaining_for_tf[i:i + 3] for i in range(0, len(remaining_for_tf), 3)]
+            tf_batches = await asyncio.gather(*(_fetch_chunk(c) for c in tf_chunks)) if tf_chunks else []
+            fetch_results: list[dict] = list(direct_pages.values()) + [item for batch in tf_batches for item in batch]
 
             candidate_pdfs: list[dict] = []
             seen_pdf_urls: set[str] = set()
+            for gpdf in gov_res.get('candidate_pdfs') or []:
+                pu = _safe_http_url(gpdf.get('document_url'))
+                if pu and pu not in seen_pdf_urls:
+                    seen_pdf_urls.add(pu)
+                    candidate_pdfs.append({
+                        'property_id': property_id,
+                        'scan_id': scan_id,
+                        'source_id': source_for_url.get(gpdf.get('source_url') or ''),
+                        'title': str(gpdf.get('title') or 'Delhi Govt Compliance PDF')[:240],
+                        'document_type': gpdf.get('document_type') or 'Fire safety',
+                        'document_url': pu,
+                        'source_url': gpdf.get('source_url') or '',
+                        'retrieved_at': datetime.now(timezone.utc).isoformat(),
+                        'match_status': 'confirmed_match',
+                    })
+
             for item in entries.values():
                 for candidate_pdf in (item['url'], item.get('pdf_url')):
                     if candidate_pdf and _looks_like_pdf(candidate_pdf) and candidate_pdf not in seen_pdf_urls:
@@ -821,11 +994,11 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                 )
                 if text and not blocked_page:
                     entries[url]['full_text'] = text[:8000]
-                    entries[url]['excerpt'] = text[:1200]
+                    entries[url]['excerpt'] = str(fetched.get('excerpt') or text)[:1200]
                     if fetched_title:
                         entries[url]['title'] = fetched_title[:300]
                     _, refined_match = _assess_name_address_match(
-                        name, address, locality, city, url, entries[url]['title'], entries[url]['full_text'][:3500],
+                        name, exact_address, locality, city, url, entries[url]['title'], entries[url]['full_text'][:3500],
                     )
                     entries[url]['match_status'] = refined_match
                     if source_for_url.get(url):
@@ -839,7 +1012,7 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                             pass
 
                 imgs = [
-                    x for x in (fetched.get('image_links') or [])
+                    x for x in (fetched.get('image_links') or fetched.get('image_urls') or [])
                     if _is_allowed_official_photo(
                         x,
                         url,
@@ -849,9 +1022,10 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                         entries[url].get('match_status') or 'unreviewed',
                     )
                 ][:12]
-                entries[url]['image_urls'] = imgs
+                if imgs:
+                    entries[url]['image_urls'] = imgs
 
-                for link in fetched.get('links') or []:
+                for link in (fetched.get('links') or fetched.get('pdf_links') or []):
                     if isinstance(link, dict):
                         link_url = _safe_http_url(link.get('url') or link.get('href'))
                         link_label = str(link.get('text') or link.get('title') or '').strip()
@@ -875,11 +1049,10 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                                 'match_status': entries[url].get('match_status') or 'unreviewed',
                             })
 
-            # Pure-Python pypdf verification: downloads candidate PDFs, extracts text ($0 LLM tokens),
-            # confirms property/hostel match and verifies actual topic before saving to DB or calling Gemini.
-            geo_task = _forward_geocode(client, name, address, locality, city)
+            # Pure-Python pypdf verification + OSM Nominatim geocoding on resolved exact address
+            geo_task = _forward_geocode(client, canon_name, exact_address, locality, city)
             pdf_task = verify_candidate_pdfs(
-                candidate_pdfs, name, address, locality, target_insts, INSTITUTE_ALIASES,
+                candidate_pdfs, name, exact_address, locality, target_insts, INSTITUTE_ALIASES,
             )
             geo_coords, verified_pdfs = await asyncio.gather(geo_task, pdf_task)
 
@@ -893,6 +1066,11 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
             all_docs = verified_pdfs
             enriched_sources = []
             for item in entries.values():
+                item_meta = dict(item.get('metadata') or {})
+                item_meta.update({
+                    'fetched': bool(item.get('full_text')),
+                    'image_urls': item.get('image_urls', []),
+                })
                 enriched_sources.append({
                     'source_type': item['source_type'],
                     'site_name': item['site_name'],
@@ -902,12 +1080,15 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                     'full_text': item.get('full_text', ''),
                     'retrieved_at': item['retrieved_at'],
                     'match_status': item.get('match_status') or 'unreviewed',
-                    'metadata': {'fetched': bool(item.get('full_text')), 'image_urls': item.get('image_urls', [])},
+                    'metadata': item_meta,
                 })
 
+            gmaps_resolved = _google_maps_url(canon_name, exact_address, locality, city)
             baseline = analyze_scan_results(
-                name, locality, city, enriched_sources, all_docs, gmaps, stage='analyzing',
+                canon_name, locality, city, enriched_sources, all_docs, gmaps_resolved, stage='analyzing',
             )
+            if exact_address:
+                baseline.setdefault('official_identity', {})['address'] = exact_address
             if geo_coords:
                 baseline.setdefault('official_identity', {}).update({
                     'lat': geo_coords['lat'],
@@ -918,10 +1099,16 @@ async def _run_scan(db: Client, property_id: str | None, scan_id: str, property_
                 'analysis': baseline,
             }).eq('id', scan_id).execute()
 
-            # Stage 3 (~4-12s): Gemini structured synthesis across verified docs, pages & Reddit
+            # HOP 3 (~4-6s): Gemini structured synthesis across JSON-LD directories, MCD/DFS live records, pypdf docs & Reddit
             final_analysis = await synthesize_with_gemini(
-                name, locality, city, enriched_sources, all_docs, gmaps, baseline,
+                canon_name, locality, city, enriched_sources, all_docs, gmaps_resolved, baseline,
             )
+            final_analysis['govt_verification'] = {
+                'mcd_check': gov_res.get('mcd_check') or {},
+                'dfs_check': gov_res.get('dfs_check') or {},
+            }
+            if exact_address and not ((final_analysis.get('official_identity') or {}).get('address')):
+                final_analysis.setdefault('official_identity', {})['address'] = exact_address
             if geo_coords:
                 final_analysis.setdefault('official_identity', {}).update({
                     'lat': geo_coords['lat'],

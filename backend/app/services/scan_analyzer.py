@@ -9,7 +9,7 @@ import httpx
 from app.config import get_settings
 
 RENT_PATTERN = re.compile(
-    r'(?:₹|rs\.?|inr)\s*([0-9][0-9,]{2,6})(?:\s*(?:/|-|to|per)\s*(?:mo|month|pm))?',
+    r'(?:₹|rs\.?|inr)\s*([0-9][0-9,]{2,8})(?:\s*(?:/|-|to|per)\s*(?:mo|month|pm|yr|year|annum))?',
     re.IGNORECASE,
 )
 RATING_PATTERN = re.compile(r'\b([1-5](?:\.[0-9])?)\s*(?:/\s*5|out of 5|stars?|★)\b', re.IGNORECASE)
@@ -87,6 +87,7 @@ BAD_IMAGE_TOKENS = (
     'collegedunia%20team', 'author', 'accessibility', 'footer', 'social', 'widget', 'bg50',
     'emblem', 'ashoka', 'satyamev', 'ministry', 'seal', 'digital-india', 'digitalindia',
     'azadi', 'swachh', 'swatch', 'mygov', 'gov_logo', 'gov-logo', 'nic.png', 'india-gov', 'g20',
+    '/faculty/', '/staff/', '/place/small/', '/_next/image', '/blog/', '/static/img/team/', 'share-default',
 )
 
 
@@ -96,9 +97,11 @@ def is_useful_photo_url(url: str) -> bool:
     lower = url.lower()
     if any(tok in lower for tok in BAD_IMAGE_TOKENS):
         return False
-    if re.search(r'[?&](?:w|h|width|height)=(?:[1-9][0-9]|1[0-4][0-9])\b', lower):
+    if re.search(r'[?&](?:w|h|width|height)=(?:[1-9][0-9]|1[0-4][0-9])\b|-150x150\.|-100x100\.', lower):
         return False
-    # Keep actual photo extensions or trusted campus/property image CDNs.
+    # Keep actual photo extensions or verified Google Maps / CDN photo URLs.
+    if 'lh3.googleusercontent.com/gps-cs-s/' in lower or 'lh3.googleusercontent.com/p/' in lower:
+        return True
     has_photo_ext = any(ext in lower for ext in ('.jpg', '.jpeg', '.webp', '.png'))
     if not has_photo_ext:
         return False
@@ -123,6 +126,8 @@ def extract_hostel_images(sources: list[dict]) -> list[dict]:
     trusted_listing_hosts = (
         'justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.',
         'collegedunia.', 'shiksha.', 'sulekha.', 'zollege.',
+        'hostel360.in', 'roomniva.com', 'propjd.com', 'magicpin.in',
+        'cofynd.com', 'yappe.in', 'your-space.in', 'zolostays.com', 'stanzaliving.com',
     )
     candidates: list[tuple[tuple[int, int], dict]] = []
     seen_paths: set[str] = set()
@@ -210,12 +215,20 @@ def analyze_scan_results(
         'Food hygiene & sanitation': ('Food / hygiene',),
     }
     checked_registries_map = {
-        'Fire safety & NOC': 'Checked Delhi Fire Services (dfs.delhi.gov.in) & official hostel portal',
-        'Building plan & occupancy': 'Checked MCD/DDA building portals & official disclosures',
-        'Municipal licence & property tax': 'Checked MCD trade/lodging registries & official prospectus',
-        'Court cases & enforcement notices': 'Checked public court/enforcement notices',
+        'Fire safety & NOC': 'Checked Delhi Fire Services (dfs.delhi.gov.in, delhi.gov.in/centralized-cos) & official portal',
+        'Building plan & occupancy': 'Checked live MCD Unauthorized Construction / Booking & Sealing register (mcdonline.nic.in) & disclosures',
+        'Municipal licence & property tax': 'Checked MCD licensing registries, live booking register & official disclosures',
+        'Court cases & enforcement notices': 'Checked Delhi High Court / IndianKanoon & live MCD booking/sealing records',
         'Food hygiene & sanitation': 'Checked FSSAI / mess hygiene disclosures & student reports',
     }
+    gov_mcd_src = next(
+        (s for s in sources if (s.get('metadata') or {}).get('gov_check_kind') == 'mcd_booking'),
+        None,
+    )
+    gov_dfs_src = next(
+        (s for s in sources if (s.get('metadata') or {}).get('gov_check_kind') == 'dfs_fsc'),
+        None,
+    )
     safety_checks: list[dict] = []
     for category, needles, guidance in SAFETY_RULES:
         expected_doc_types = category_doc_map.get(category, ())
@@ -243,7 +256,8 @@ def analyze_scan_results(
                 'excerpt': _clean_snippet(s.get('excerpt', ''), 180),
             }
             for s in sources
-            if (
+            if not (s.get('metadata') or {}).get('gov_check_kind')
+            and (
                 (s.get('source_type') == 'official' and (category not in strict_official_categories or s.get('match_status') in ('confirmed_match', None)))
                 or category not in strict_official_categories
             )
@@ -264,12 +278,53 @@ def analyze_scan_results(
 
         found = bool(matched_docs or dedup_sources)
         checked_hint = checked_registries_map.get(category, '')
+        note_text = guidance if found else f"Not found online ({checked_hint}). {guidance}"
+
+        # Enrich Building/Court & Fire checks with live government portal verification results
+        if category == 'Building plan & occupancy' and gov_mcd_src:
+            mcd_res = (gov_mcd_src.get('metadata') or {}).get('gov_result') or {}
+            if mcd_res.get('status') == 'mcd_booking_found':
+                found = True
+                note_text = f"{mcd_res.get('summary', '')} {guidance}".strip()
+            elif mcd_res.get('checked'):
+                note_text = f"{mcd_res.get('summary', '')} {guidance}".strip()
+            if gov_mcd_src.get('source_url') and gov_mcd_src['source_url'] not in seen_urls:
+                dedup_sources.insert(0, {
+                    'title': gov_mcd_src.get('title') or 'MCD Booking & Sealing Register',
+                    'site_name': 'mcdonline.nic.in',
+                    'source_url': gov_mcd_src.get('source_url'),
+                    'source_type': 'official',
+                    'excerpt': mcd_res.get('summary', ''),
+                })
+        elif category == 'Fire safety & NOC' and gov_dfs_src:
+            dfs_res = (gov_dfs_src.get('metadata') or {}).get('gov_result') or {}
+            if dfs_res.get('status') == 'dfs_record_found':
+                found = True
+                note_text = f"{dfs_res.get('summary', '')} {guidance}".strip()
+            elif not found and dfs_res.get('checked'):
+                note_text = dfs_res.get('summary', note_text)
+            if gov_dfs_src.get('source_url') and gov_dfs_src['source_url'] not in seen_urls:
+                dedup_sources.append({
+                    'title': gov_dfs_src.get('title') or 'Delhi Fire Service Orders Portal',
+                    'site_name': 'delhi.gov.in',
+                    'source_url': gov_dfs_src.get('source_url'),
+                    'source_type': 'official',
+                    'excerpt': dfs_res.get('summary', ''),
+                })
+        elif category == 'Court cases & enforcement notices' and gov_mcd_src:
+            mcd_res = (gov_mcd_src.get('metadata') or {}).get('gov_result') or {}
+            if mcd_res.get('status') == 'mcd_booking_found':
+                found = True
+                note_text = f"{mcd_res.get('summary', '')} {guidance}".strip()
+            elif not found and mcd_res.get('checked'):
+                note_text = f"{mcd_res.get('summary', '')} {guidance}".strip()
+
         safety_checks.append({
             'category': category,
             'status': 'records_or_leads_found' if found else 'not_found_online',
             'documents': matched_docs[:5],
-            'sources': dedup_sources,
-            'note': guidance if found else f"Not found online ({checked_hint}). {guidance}",
+            'sources': dedup_sources[:5],
+            'note': note_text,
             'checked_sites': checked_hint,
         })
 
@@ -507,7 +562,7 @@ async def synthesize_with_gemini(
         f"'{property_name}' (locality: '{locality or 'Delhi'}', city: '{city}'). Never invent facts, fees, quotes, or ratings not present in the sources.\n"
         f"CRITICAL DISAMBIGUATION RULE: Verify PG/hostel name + address/campus identity strictly. Only include facts, fees, and Reddit quotes that belong to '{property_name}' in '{locality or city}'. "
         "If any source discusses a similarly named hostel at a DIFFERENT institute, city, or address, completely ignore it.\n"
-        "FEE & SOURCE ATTRIBUTION PRIORITY RULE: Use Official PG/hostel websites & verified official PDFs FIRST for fees/charges. When official fees are missing, check Justdial/listing portals OR extract student-reported fees from Reddit chats, and ALWAYS state clearly in `rent_display`, `fee_breakdown.source_kind`, and `overview_summary` whether fees came from the Official website, Justdial/portal, or Student-reported (from Reddit — not official site).\n\n"
+        "FEE & SOURCE ATTRIBUTION PRIORITY RULE: Use Official PG/hostel websites & verified official PDFs FIRST for fees/charges. When official fees are missing, extract verified fees from RoomNiva/PropJD/Hostel360/Magicbricks/Justdial OR student-reported fees from Reddit chats, and ALWAYS state clearly in `rent_display`, `fee_breakdown`, and `overview_summary` where fees came from (e.g. RoomNiva/PropJD, Official site, or Reddit — not official site). Include floor counts, basement usage if mentioned, and live MCD/DFS government check findings honestly inside `safety_checks` without marking unverified PGs as compliant unless backed by an actual record.\n\n"
         "Return STRICT JSON (no markdown fences) with this exact structure:\n"
         "{\n"
         '  "official_identity": {"official_name": "exact official name found in docs or query", "address": "exact verified street/locality address found", "management": "managing trust/operator if stated"},\n'
@@ -554,18 +609,26 @@ async def synthesize_with_gemini(
         endpoint += '/chat/completions'
 
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(26.0, connect=6.0)) as client:
-            resp = await client.post(
-                endpoint,
-                headers={'Authorization': f'Bearer {settings.vision_api_key}', 'Content-Type': 'application/json'},
-                json={
-                    'model': settings.vision_model,
-                    'temperature': 0.1,
-                    'messages': [{'role': 'user', 'content': prompt}],
-                },
-            )
-            resp.raise_for_status()
-            content = resp.json()['choices'][0]['message']['content']
+        content = ''
+        async with httpx.AsyncClient(timeout=httpx.Timeout(32.0, connect=6.0)) as client:
+            for attempt in range(2):
+                resp = await client.post(
+                    endpoint,
+                    headers={'Authorization': f'Bearer {settings.vision_api_key}', 'Content-Type': 'application/json'},
+                    json={
+                        'model': settings.vision_model,
+                        'temperature': 0.1,
+                        'response_format': {'type': 'json_object'},
+                        'messages': [{'role': 'user', 'content': prompt}],
+                    },
+                )
+                if resp.status_code in (429, 502, 503) and attempt == 0:
+                    import asyncio
+                    await asyncio.sleep(1.5)
+                    continue
+                resp.raise_for_status()
+                content = resp.json()['choices'][0]['message']['content']
+                break
         if isinstance(content, list):
             content = ''.join(b.get('text', '') for b in content if isinstance(b, dict))
         match = re.search(r'\{.*\}', str(content), flags=re.S)

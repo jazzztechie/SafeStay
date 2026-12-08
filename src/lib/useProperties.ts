@@ -43,7 +43,11 @@ function isAllowedCoverUrl(img: { url?: string; source_type?: string; match_stat
   if (collegeHint.toLowerCase().includes('igdtuw') && lower.includes('aud.delhi.gov.in')) return false
   if (srcType === 'official' || srcType === 'property_site') return true
   if (srcType === 'review_platform') {
-    const trusted = ['justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.', 'collegedunia.', 'shiksha.']
+    const trusted = [
+      'justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.', 'collegedunia.', 'shiksha.',
+      'hostel360.in', 'roomniva.com', 'propjd.com', 'magicpin.in', 'yappe.in', 'cofynd.com',
+      'your-space.in', 'zolostays.com', 'stanzaliving.com',
+    ]
     const siteLower = `${img.site_name || ''} ${lower}`.toLowerCase()
     return (img.match_status === 'confirmed_match' || img.match_status === 'name_and_address_matched') && trusted.some((t) => siteLower.includes(t))
   }

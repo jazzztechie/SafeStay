@@ -954,7 +954,11 @@ export function isOfficialHostelPhoto(img: HostelImage): boolean {
   if (BLOCKED_PHOTO_SUBSTRINGS.some((token) => blob.includes(token))) return false
   if (srcType === 'official' || srcType === 'property_site') return true
   if (srcType === 'review_platform') {
-    const trusted = ['justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.', 'collegedunia.', 'shiksha.']
+    const trusted = [
+      'justdial.', 'magicbricks.', 'nobroker.', 'housing.com', '99acres.', 'collegedunia.', 'shiksha.',
+      'hostel360.in', 'roomniva.com', 'propjd.com', 'magicpin.in', 'yappe.in', 'cofynd.com',
+      'your-space.in', 'zolostays.com', 'stanzaliving.com',
+    ]
     return (img.match_status === 'confirmed_match' || img.match_status === 'name_and_address_matched') && trusted.some((t) => blob.includes(t))
   }
   return false
